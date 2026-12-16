@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowRight, KeyRound, Lock, ShieldCheck, User as UserIcon } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { ArrowRight, KeyRound, Lock, RefreshCw, ShieldCheck, User as UserIcon } from 'lucide-react';
 import type { UserProfile } from '../types';
 import {
   fetchAuthStatus,
@@ -15,6 +15,7 @@ interface LoginScreenProps {
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
   const [checkingStatus, setCheckingStatus] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
+  const [connectionWarning, setConnectionWarning] = useState<string | null>(null);
 
   const [userId, setUserId] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -23,23 +24,27 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    fetchAuthStatus()
-      .then((res) => {
-        if (!active) return;
-        setSetupRequired(res.setupRequired);
-      })
-      .catch(() => {
-        if (active) setSetupRequired(false);
-      })
-      .finally(() => {
-        if (active) setCheckingStatus(false);
-      });
-    return () => {
-      active = false;
-    };
+  const checkStatus = useCallback(async () => {
+    setCheckingStatus(true);
+    setConnectionWarning(null);
+    try {
+      const res = await fetchAuthStatus();
+      setSetupRequired(res.setupRequired);
+    } catch (err) {
+      setSetupRequired(false);
+      setConnectionWarning(
+        err instanceof Error
+          ? err.message
+          : 'Tidak dapat terhubung ke server aplikasi. Coba muat ulang halaman.'
+      );
+    } finally {
+      setCheckingStatus(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void checkStatus();
+  }, [checkStatus]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -129,6 +134,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                   </p>
 
                   <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+                    {connectionWarning && !error && (
+                      <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 space-y-2">
+                        <p className="font-medium leading-relaxed">{connectionWarning}</p>
+                        <button
+                          type="button"
+                          onClick={() => void checkStatus()}
+                          className="inline-flex items-center gap-1.5 font-semibold text-amber-950 underline underline-offset-2 hover:text-amber-700 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Hubungkan Ulang</span>
+                        </button>
+                      </div>
+                    )}
+
                     {error && (
                       <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800">
                         {error}

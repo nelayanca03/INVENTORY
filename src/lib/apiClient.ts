@@ -31,22 +31,63 @@ async function rawFetchJson<T>(
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    Accept: 'application/json',
   };
   if (!options.skipAuth && memoryToken) {
     headers.Authorization = `Bearer ${memoryToken}`;
   }
 
-  const res = await fetch(endpoint, {
-    method: options.method || 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  const maxAttempts = 3;
+  let lastStatus = 0;
 
-  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
-  if (!res.ok) {
-    throw new Error(data.error || `Permintaan gagal (${res.status}).`);
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const res = await fetch(endpoint, {
+      method: options.method || 'GET',
+      headers,
+      cache: 'no-store',
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+
+    lastStatus = res.status;
+    const contentType = res.headers.get('content-type') || '';
+    const isJson = contentType.includes('application/json');
+    const data = (isJson ? await res.json().catch(() => ({})) : {}) as {
+      error?: string;
+    } & T;
+
+    if (res.ok) {
+      if (!isJson) {
+        if (attempt < maxAttempts) {
+          await new Promise((resolve) => window.setTimeout(resolve, attempt * 700));
+          continue;
+        }
+        throw new Error(
+          'Respons server tidak sesuai format API. Muat ulang halaman lalu coba kembali.'
+        );
+      }
+      return data;
+    }
+
+    // If the proxy/container is mid-restart, it may briefly return non-JSON 404/502/503/504.
+    const isTransientProxyMiss =
+      !isJson && !data.error && [404, 502, 503, 504].includes(res.status);
+    if (isTransientProxyMiss && attempt < maxAttempts) {
+      await new Promise((resolve) => window.setTimeout(resolve, attempt * 700));
+      continue;
+    }
+
+    if (data.error) {
+      throw new Error(data.error);
+    }
+    if (res.status === 404 && !isJson) {
+      throw new Error(
+        'Server API belum merespons (404). Tunggu beberapa detik atau muat ulang halaman lalu coba lagi.'
+      );
+    }
+    throw new Error(`Permintaan gagal (${res.status}).`);
   }
-  return data;
+
+  throw new Error(`Permintaan gagal (${lastStatus || 503}).`);
 }
 
 export async function fetchAuthStatus(): Promise<{

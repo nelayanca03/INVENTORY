@@ -182,7 +182,20 @@ interface AuthenticatedRequest extends Request {
 // Constants & Security Helpers
 // =============================================================================
 
-const PORT = Number(process.env.PORT || 3000);
+function resolvePort(): number {
+  if (process.env.PORT) {
+    const parsed = Number(process.env.PORT);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  const portFlagIdx = process.argv.indexOf('--port');
+  if (portFlagIdx !== -1 && process.argv[portFlagIdx + 1]) {
+    const parsed = Number(process.argv[portFlagIdx + 1]);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 3000;
+}
+
+const PORT = resolvePort();
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const DATA_FILE = path.join(DATA_DIR, 'inventory-store.json');
@@ -603,6 +616,20 @@ async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '4mb' }));
+
+  // Prevent browsers, proxies, or service workers from caching JSON API responses
+  app.use('/api', (req, res, next) => {
+    if (!req.path.startsWith('/photos/')) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    }
+    next();
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, timestamp: new Date().toISOString() });
+  });
 
   // --- Auth Status & Setup ---
   app.get('/api/auth/status', (_req, res) => {
@@ -2246,12 +2273,24 @@ async function startServer(): Promise<void> {
     });
   });
 
+  // Always return JSON 404 for unmatched /api/* routes instead of falling through to SPA HTML
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({
+      error: `Endpoint API tidak ditemukan: ${req.method} ${req.originalUrl}`,
+    });
+  });
+
   // --- Frontend Serving (Vite dev middleware or static dist) ---
-  if (process.env.NODE_ENV === 'production') {
-    const distDir = path.resolve(process.cwd(), 'dist');
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const distIndex = path.join(distDir, 'index.html');
+  const isProduction =
+    process.env.NODE_ENV === 'production' ||
+    (process.env.npm_lifecycle_event === 'start' && fs.existsSync(distIndex));
+
+  if (isProduction) {
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      res.sendFile(distIndex);
     });
   } else {
     const { createServer: createViteServer } = await import('vite');
@@ -2263,7 +2302,9 @@ async function startServer(): Promise<void> {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`StokLintas server running on http://0.0.0.0:${PORT}`);
+    console.log(
+      `StokLintas server running on http://0.0.0.0:${PORT} (${isProduction ? 'production' : 'development'})`
+    );
   });
 }
 
