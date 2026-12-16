@@ -1,0 +1,6 @@
+{
+  "name": "StokLintas",
+  "description": "Sistem inventori multi-cabang real-time dengan transfer antar lokasi, laporan mutasi stok, kontrol akses cabang, import/export Excel & CSV, serta mode offline.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

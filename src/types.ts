@@ -1,0 +1,254 @@
+export type UserRole = 'central_admin' | 'branch_admin' | 'branch_staff';
+
+export type MutationType =
+  | 'stock_in'
+  | 'bt_retur'
+  | 'costing_pecah'
+  | 'costing_rusak'
+  | 'costing_pemakaian'
+  | 'costing_lainnya'
+  | 'opname'
+  | 'transfer_out'
+  | 'transfer_in'
+  | 'import';
+
+export type ViewTab =
+  | 'inventory'
+  | 'opname'
+  | 'master'
+  | 'transfers'
+  | 'mutations'
+  | 'import_export'
+  | 'branches';
+
+export interface UserProfile {
+  id: string; // Login ID
+  displayName: string;
+  role: UserRole;
+  branchId: string;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LocationDoc {
+  id: string;
+  code: string;
+  name: string;
+  city: string;
+  address: string;
+  active: boolean;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InventoryItem {
+  kodeStok: string; // Canonical primary key (Product Code)
+  name: string;
+  category: string;
+  subCategory: string;
+  unit: string;
+  unitPrice: number;
+  minStock: number;
+  description: string;
+  photoUrl: string;
+  active: boolean;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StockLedger {
+  id: string; // `${kodeStok}__${locationId}`
+  kodeStok: string;
+  locationId: string;
+  awal: number;
+  barangMasuk: number;
+  btRetur: number;
+  costingPecah: number;
+  costingRusak: number;
+  costingPemakaian: number;
+  costingTransfer: number;
+  costingLainnya: number;
+  fisik: number;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface StockTransfer {
+  id: string;
+  transferCode: string;
+  kodeStok: string;
+  itemName: string;
+  fromLocationId: string;
+  toLocationId: string;
+  qty: number;
+  notes: string;
+  createdBy: string;
+  createdByName: string;
+  createdAt: string;
+}
+
+export interface StockMutation {
+  id: string;
+  kodeStok: string;
+  itemName: string;
+  locationId: string;
+  type: MutationType;
+  qtyBefore: number;
+  delta: number;
+  qtyAfter: number;
+  referenceCode: string;
+  transferId: string;
+  notes: string;
+  actorId: string;
+  actorName: string;
+  createdAt: string;
+}
+
+export interface OpnameEntry {
+  kodeStok: string;
+  fisikAwal: number;
+  fisikSesudah: number;
+  notes: string;
+}
+
+export interface OpnameSession {
+  id: string; // `${locationId}__${checkDate}`
+  locationId: string;
+  checkDate: string; // YYYY-MM-DD
+  entries: OpnameEntry[];
+  notes: string;
+  updatedBy: string;
+  updatedByName: string;
+  updatedAt: string;
+}
+
+export type OpnameLogAction = 'add' | 'subtract' | 'save_opname';
+
+export interface OpnameLogEntry {
+  id: string;
+  locationId: string;
+  locationCode: string;
+  locationName: string;
+  checkDate: string;
+  kodeStok: string;
+  itemName: string;
+  action: OpnameLogAction;
+  delta: number;
+  totalBefore: number;
+  totalAfter: number;
+  spot: string;
+  notes: string;
+  actorId: string;
+  actorName: string;
+  createdAt: string;
+}
+
+export interface AppSnapshot {
+  seeded: boolean;
+  periodLabel: string;
+  allowInsufficientStockTransfer?: boolean;
+  locations: LocationDoc[];
+  items: InventoryItem[];
+  stockLevels: StockLedger[];
+  opnameSessions: OpnameSession[];
+  opnameLogs?: OpnameLogEntry[];
+  transfers: StockTransfer[];
+  mutations: StockMutation[];
+  users: UserProfile[];
+}
+
+export interface ParsedImportRow {
+  rowNumber: number;
+  no: number;
+  productName: string;
+  productCode: string;
+  category: string;
+  subCategory: string;
+  unit: string;
+  opnameQty: number;
+  unitPrice?: number;
+  error?: string;
+}
+
+export const SCHEMA_LIMITS = {
+  kodeStokPattern: /^[A-Z0-9\-_.]+$/,
+  locationCodePattern: /^[A-Z0-9-]+$/,
+  userIdPattern: /^[a-z0-9._-]+$/,
+  displayNameMax: 100,
+  locationCodeMax: 32,
+  locationNameMax: 100,
+  cityMax: 80,
+  addressMax: 250,
+  kodeStokMax: 40,
+  itemNameMax: 140,
+  categoryMax: 60,
+  unitMax: 24,
+  descriptionMax: 400,
+  photoUrlMax: 500,
+  notesMax: 300,
+  referenceCodeMax: 64,
+  maxQty: 10_000_000,
+} as const;
+
+export function sanitizeKodeStok(raw: string): string {
+  return raw
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^A-Z0-9\-_.]/g, '')
+    .slice(0, SCHEMA_LIMITS.kodeStokMax);
+}
+
+export function sanitizeLocationCode(raw: string): string {
+  return raw
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^A-Z0-9-]/g, '')
+    .slice(0, SCHEMA_LIMITS.locationCodeMax);
+}
+
+export function computeSaldoAkhir(ledger?: StockLedger | null): number {
+  if (!ledger) return 0;
+  const costingTotal =
+    ledger.costingPecah +
+    ledger.costingRusak +
+    ledger.costingPemakaian +
+    ledger.costingTransfer +
+    ledger.costingLainnya;
+  return Math.max(0, ledger.awal + ledger.barangMasuk - ledger.btRetur - costingTotal);
+}
+
+export function formatLedgerQty(val: number): string {
+  if (!val) return '-';
+  if (val < 0) return `(${Math.abs(val).toLocaleString('id-ID')})`;
+  return val.toLocaleString('id-ID');
+}
+
+export function formatLedgerValue(val: number): string {
+  if (!val) return '-';
+  if (val < 0) return `(${Math.abs(val).toLocaleString('id-ID')})`;
+  return val.toLocaleString('id-ID');
+}
+
+export const ROLE_LABELS: Record<UserRole, string> = {
+  central_admin: 'Admin Pusat',
+  branch_admin: 'Admin Cabang',
+  branch_staff: 'Staf Cabang',
+};
+
+export const MUTATION_TYPE_LABELS: Record<MutationType, string> = {
+  stock_in: 'Barang Masuk',
+  bt_retur: 'BT Retur',
+  costing_pecah: 'Costing · Pecah',
+  costing_rusak: 'Costing · Rusak',
+  costing_pemakaian: 'Costing · Pemakaian',
+  costing_lainnya: 'Costing · Lainnya',
+  opname: 'Stock Opname (Fisik)',
+  transfer_out: 'Transfer Keluar',
+  transfer_in: 'Transfer Masuk',
+  import: 'Import Massal',
+};

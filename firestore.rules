@@ -1,0 +1,465 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 1: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Primitive Helpers (Zero DB Reads)
+    // =========================================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOptionalId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]*$');
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'nelayanca03@gmail.com';
+    }
+
+    // =========================================================================
+    // Relational RBAC Helpers (Single Request-Constant Lookup on users/{uid})
+    // =========================================================================
+
+    function userDocPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function hasUserProfile() {
+      return isVerifiedUser() && exists(userDocPath());
+    }
+
+    function userProfile() {
+      return get(userDocPath()).data;
+    }
+
+    function isCentralAdmin() {
+      return isBootstrappedAdmin() || (hasUserProfile() && userProfile().role == 'central_admin');
+    }
+
+    function isBranchAdmin() {
+      return hasUserProfile() && userProfile().role == 'branch_admin';
+    }
+
+    function isOrgMember() {
+      return isBootstrappedAdmin() || (hasUserProfile() && userProfile().orgId == 'stoklintas-main');
+    }
+
+    function userBranchId() {
+      return hasUserProfile() ? userProfile().branchId : '';
+    }
+
+    function canManageBranch(locationId) {
+      return isCentralAdmin() || (isOrgMember() && userBranchId() == locationId);
+    }
+
+    // =========================================================================
+    // Entity Validation Blueprints (Synchronized with firebase-blueprint.json)
+    // =========================================================================
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'branchId', 'orgId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'branchId', 'orgId', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role is string && data.role in ['central_admin', 'branch_admin', 'branch_staff']
+        && data.branchId is string && data.branchId.size() <= 64 && data.branchId.matches('^[a-zA-Z0-9_\\-]*$')
+        && data.orgId is string && data.orgId == 'stoklintas-main'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['email', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'updatedAt'])
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLocation(data) {
+      return data.keys().hasAll(['code', 'name', 'city', 'address', 'active', 'orgId', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'name', 'city', 'address', 'active', 'orgId', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 32 && data.code.matches('^[A-Z0-9\\-]+$')
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.city is string && data.city.size() <= 80
+        && data.address is string && data.address.size() <= 250
+        && data.active is bool
+        && data.orgId is string && data.orgId == 'stoklintas-main'
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInventoryItem(data) {
+      return data.keys().hasAll(['sku', 'name', 'category', 'unit', 'minStock', 'description', 'photoUrl', 'active', 'orgId', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['sku', 'name', 'category', 'unit', 'minStock', 'description', 'photoUrl', 'active', 'orgId', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.sku is string && data.sku.size() >= 2 && data.sku.size() <= 40 && data.sku.matches('^[A-Z0-9\\-_.]+$')
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 140
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 60
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 24
+        && (data.minStock is int || data.minStock is float) && data.minStock >= 0 && data.minStock <= 1000000
+        && data.description is string && data.description.size() <= 400
+        && data.photoUrl is string && data.photoUrl.size() <= 500
+        && data.active is bool
+        && data.orgId is string && data.orgId == 'stoklintas-main'
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStockLevel(data, stockId) {
+      return data.keys().hasAll(['itemId', 'locationId', 'qty', 'orgId', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['itemId', 'locationId', 'qty', 'orgId', 'updatedBy', 'updatedAt'])
+        && isValidId(data.itemId)
+        && isValidId(data.locationId)
+        && stockId == (data.itemId + '__' + data.locationId)
+        && (data.qty is int || data.qty is float) && data.qty >= 0 && data.qty <= 10000000
+        && data.orgId is string && data.orgId == 'stoklintas-main'
+        && isValidId(data.updatedBy)
+        && data.updatedBy == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStockTransfer(data) {
+      return data.keys().hasAll([
+          'transferCode', 'itemId', 'itemSku', 'itemName',
+          'fromLocationId', 'toLocationId', 'qty', 'status',
+          'notes', 'orgId', 'createdBy', 'createdByName',
+          'receivedBy', 'receivedByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'transferCode', 'itemId', 'itemSku', 'itemName',
+          'fromLocationId', 'toLocationId', 'qty', 'status',
+          'notes', 'orgId', 'createdBy', 'createdByName',
+          'receivedBy', 'receivedByName', 'createdAt', 'updatedAt'
+        ])
+        && data.transferCode is string && data.transferCode.size() >= 3 && data.transferCode.size() <= 40 && data.transferCode.matches('^[A-Z0-9\\-]+$')
+        && isValidId(data.itemId)
+        && data.itemSku is string && data.itemSku.size() >= 2 && data.itemSku.size() <= 40 && data.itemSku.matches('^[A-Z0-9\\-_.]+$')
+        && data.itemName is string && data.itemName.size() >= 2 && data.itemName.size() <= 140
+        && isValidId(data.fromLocationId)
+        && isValidId(data.toLocationId)
+        && data.fromLocationId != data.toLocationId
+        && (data.qty is int || data.qty is float) && data.qty > 0 && data.qty <= 10000000
+        && data.status is string && data.status in ['in_transit', 'completed', 'cancelled']
+        && data.notes is string && data.notes.size() <= 300
+        && data.orgId is string && data.orgId == 'stoklintas-main'
+        && isValidId(data.createdBy)
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100
+        && isValidOptionalId(data.receivedBy)
+        && data.receivedByName is string && data.receivedByName.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStockMutation(data) {
+      return data.keys().hasAll([
+          'itemId', 'itemSku', 'itemName', 'locationId',
+          'type', 'qtyBefore', 'delta', 'qtyAfter',
+          'referenceCode', 'transferId', 'notes',
+          'orgId', 'actorId', 'actorName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'itemId', 'itemSku', 'itemName', 'locationId',
+          'type', 'qtyBefore', 'delta', 'qtyAfter',
+          'referenceCode', 'transferId', 'notes',
+          'orgId', 'actorId', 'actorName', 'createdAt'
+        ])
+        && isValidId(data.itemId)
+        && data.itemSku is string && data.itemSku.size() >= 2 && data.itemSku.size() <= 40 && data.itemSku.matches('^[A-Z0-9\\-_.]+$')
+        && data.itemName is string && data.itemName.size() >= 2 && data.itemName.size() <= 140
+        && isValidId(data.locationId)
+        && data.type is string && data.type in ['stock_in', 'stock_out', 'opname', 'transfer_out', 'transfer_in', 'import']
+        && (data.qtyBefore is int || data.qtyBefore is float) && data.qtyBefore >= 0 && data.qtyBefore <= 10000000
+        && (data.delta is int || data.delta is float) && data.delta >= -10000000 && data.delta <= 10000000
+        && (data.qtyAfter is int || data.qtyAfter is float) && data.qtyAfter >= 0 && data.qtyAfter <= 10000000
+        && data.qtyAfter == (data.qtyBefore + data.delta)
+        && data.referenceCode is string && data.referenceCode.size() <= 64
+        && isValidOptionalId(data.transferId)
+        && data.notes is string && data.notes.size() <= 300
+        && data.orgId is string && data.orgId == 'stoklintas-main'
+        && isValidId(data.actorId) && data.actorId == request.auth.uid
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMetaSeed(data) {
+      return data.keys().hasAll(['seeded', 'seededBy', 'orgId', 'createdAt'])
+        && data.keys().hasOnly(['seeded', 'seededBy', 'orgId', 'createdAt'])
+        && data.seeded is bool
+        && isValidId(data.seededBy) && data.seededBy == request.auth.uid
+        && data.orgId is string && data.orgId == 'stoklintas-main'
+        && data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collection: users & isolated PII subcollection
+    // =========================================================================
+
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && (isOwner(userId) || isCentralAdmin());
+      allow list: if isVerifiedUser() && existing().orgId == 'stoklintas-main' && isCentralAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId) && isBootstrappedAdmin() && incoming().role == 'central_admin') ||
+          (isOwner(userId) && incoming().role == 'branch_staff') ||
+          isCentralAdmin()
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().orgId == existing().orgId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: Central Admin can assign roles & branches
+          (isCentralAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'branchId', 'updatedAt'])) ||
+          // Tier 2: Owner can only update their own displayName
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+        );
+
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && docId == 'info' && (isOwner(userId) || isCentralAdmin());
+        allow list: if false;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && docId == 'info'
+          && isValidUserPrivateInfo(incoming())
+          && incoming().updatedAt == request.time
+          && isOwner(userId)
+          && incoming().email == request.auth.token.email;
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && docId == 'info'
+          && isValidUserPrivateInfo(incoming())
+          && incoming().updatedAt == request.time
+          && isOwner(userId)
+          && incoming().email == request.auth.token.email
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+        allow delete: if false;
+      }
+    }
+
+    // =========================================================================
+    // Collection: locations (Branches / Warehouses)
+    // =========================================================================
+
+    match /locations/{locationId} {
+      allow get: if isVerifiedUser() && isValidId(locationId) && (resource == null || existing().orgId == 'stoklintas-main') && isOrgMember();
+      allow list: if isVerifiedUser() && existing().orgId == 'stoklintas-main' && isOrgMember();
+
+      allow create: if isVerifiedUser()
+        && isValidId(locationId)
+        && isValidLocation(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isCentralAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(locationId)
+        && isValidLocation(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().orgId == existing().orgId
+        && incoming().updatedAt == request.time
+        && isCentralAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'city', 'address', 'active', 'updatedAt']);
+
+      allow delete: if isVerifiedUser() && isValidId(locationId) && isCentralAdmin();
+    }
+
+    // =========================================================================
+    // Collection: items (Master Product Catalog)
+    // =========================================================================
+
+    match /items/{itemId} {
+      allow get: if isVerifiedUser() && isValidId(itemId) && (resource == null || existing().orgId == 'stoklintas-main') && isOrgMember();
+      allow list: if isVerifiedUser() && existing().orgId == 'stoklintas-main' && isOrgMember();
+
+      allow create: if isVerifiedUser()
+        && isValidId(itemId)
+        && isValidInventoryItem(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isCentralAdmin() || isBranchAdmin() || isOrgMember());
+
+      allow update: if isVerifiedUser()
+        && isValidId(itemId)
+        && isValidInventoryItem(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().orgId == existing().orgId
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: Central Admin & Branch Admin can edit catalog fields
+          ((isCentralAdmin() || isBranchAdmin()) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'name', 'category', 'unit', 'minStock', 'description', 'photoUrl', 'active', 'updatedAt'])) ||
+          // Tier 2: Branch staff can update item photo or description only
+          (isOrgMember() && incoming().diff(existing()).affectedKeys().hasOnly(['description', 'photoUrl', 'updatedAt']))
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(itemId) && isCentralAdmin();
+    }
+
+    // =========================================================================
+    // Collection: stock_levels (Real-time Per-Location Stock)
+    // =========================================================================
+
+    match /stock_levels/{stockId} {
+      allow get: if isVerifiedUser() && isValidId(stockId) && (resource == null || existing().orgId == 'stoklintas-main') && isOrgMember();
+      allow list: if isVerifiedUser() && existing().orgId == 'stoklintas-main' && isOrgMember();
+
+      allow create: if isVerifiedUser()
+        && isValidId(stockId)
+        && isValidStockLevel(incoming(), stockId)
+        && incoming().updatedAt == request.time
+        && canManageBranch(incoming().locationId)
+        && existsAfter(/databases/$(database)/documents/items/$(incoming().itemId))
+        && existsAfter(/databases/$(database)/documents/locations/$(incoming().locationId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(stockId)
+        && isValidStockLevel(incoming(), stockId)
+        && incoming().itemId == existing().itemId
+        && incoming().locationId == existing().locationId
+        && incoming().orgId == existing().orgId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['qty', 'updatedBy', 'updatedAt'])
+        && canManageBranch(existing().locationId);
+
+      allow delete: if isVerifiedUser() && isValidId(stockId) && isCentralAdmin();
+    }
+
+    // =========================================================================
+    // Collection: transfers (Inter-Location Logistics Transfers)
+    // =========================================================================
+
+    match /transfers/{transferId} {
+      allow get: if isVerifiedUser() && isValidId(transferId) && (resource == null || existing().orgId == 'stoklintas-main') && isOrgMember();
+      allow list: if isVerifiedUser() && existing().orgId == 'stoklintas-main' && isOrgMember();
+
+      allow create: if isVerifiedUser()
+        && isValidId(transferId)
+        && isValidStockTransfer(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/items/$(incoming().itemId))
+        && existsAfter(/databases/$(database)/documents/locations/$(incoming().fromLocationId))
+        && existsAfter(/databases/$(database)/documents/locations/$(incoming().toLocationId))
+        && (
+          // Central Admin may create either in_transit or direct completed transfers
+          (isCentralAdmin() && incoming().status in ['in_transit', 'completed']) ||
+          // Branch users may only dispatch in_transit transfers from their own assigned branch
+          (canManageBranch(incoming().fromLocationId) && incoming().status == 'in_transit' && incoming().receivedBy == '' && incoming().receivedByName == '')
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(transferId)
+        && isValidStockTransfer(incoming())
+        && incoming().transferCode == existing().transferCode
+        && incoming().itemId == existing().itemId
+        && incoming().itemSku == existing().itemSku
+        && incoming().itemName == existing().itemName
+        && incoming().fromLocationId == existing().fromLocationId
+        && incoming().toLocationId == existing().toLocationId
+        && incoming().qty == existing().qty
+        && incoming().orgId == existing().orgId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdByName == existing().createdByName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Terminal State Lock: Non-admin updates strictly require existing status == 'in_transit'
+          (existing().status == 'in_transit' && incoming().status == 'completed'
+            && canManageBranch(existing().toLocationId)
+            && incoming().receivedBy == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'receivedBy', 'receivedByName', 'notes', 'updatedAt'])) ||
+          (existing().status == 'in_transit' && incoming().status == 'cancelled'
+            && (isCentralAdmin() || canManageBranch(existing().fromLocationId))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt'])) ||
+          // Central Admin override escape hatch
+          (isCentralAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'receivedBy', 'receivedByName', 'notes', 'updatedAt']))
+        );
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // Collection: mutations (Immutable Stock Mutation Audit Log)
+    // =========================================================================
+
+    match /mutations/{mutationId} {
+      allow get: if isVerifiedUser() && isValidId(mutationId) && (resource == null || existing().orgId == 'stoklintas-main') && isOrgMember();
+      allow list: if isVerifiedUser() && existing().orgId == 'stoklintas-main' && isOrgMember();
+
+      allow create: if isVerifiedUser()
+        && isValidId(mutationId)
+        && isValidStockMutation(incoming())
+        && incoming().createdAt == request.time
+        && canManageBranch(incoming().locationId)
+        && existsAfter(/databases/$(database)/documents/items/$(incoming().itemId))
+        && existsAfter(/databases/$(database)/documents/locations/$(incoming().locationId))
+        && (
+          !(incoming().type in ['transfer_out', 'transfer_in']) ||
+          (incoming().transferId.size() > 0 && existsAfter(/databases/$(database)/documents/transfers/$(incoming().transferId)))
+        );
+
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // Collection: meta (One-time Demo Seed Sentinel)
+    // =========================================================================
+
+    match /meta/{docId} {
+      allow get: if isVerifiedUser() && isValidId(docId) && (resource == null || existing().orgId == 'stoklintas-main') && isOrgMember();
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && docId == 'seed_status'
+        && isValidMetaSeed(incoming())
+        && incoming().createdAt == request.time
+        && isCentralAdmin();
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

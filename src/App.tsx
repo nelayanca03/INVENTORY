@@ -1,0 +1,667 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ArrowLeftRight,
+  Building2,
+  ClipboardCheck,
+  ClipboardList,
+  Cloud,
+  CloudOff,
+  FileSpreadsheet,
+  Layers,
+  LogOut,
+  Menu,
+  Package,
+  Plus,
+  X,
+} from 'lucide-react';
+import {
+  ROLE_LABELS,
+  type AppSnapshot,
+  type InventoryItem,
+  type StockLedger,
+  type UserProfile,
+  type ViewTab,
+} from './types';
+import {
+  fetchSnapshot,
+  flushOfflineQueue,
+  isOfflineNow,
+  mutateOrQueue,
+  setAuthToken,
+  setManualOfflineState,
+  subscribeLiveEvents,
+} from './lib/apiClient';
+import {
+  listOfflineOps,
+  loadCachedSnapshot,
+  saveCachedSnapshot,
+} from './lib/offlineStore';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { LoginScreen } from './components/LoginScreen';
+import { InventoryView } from './components/InventoryView';
+import { OpnameCheckView } from './components/OpnameCheckView';
+import { MasterCatalogView } from './components/MasterCatalogView';
+import { TransfersView } from './components/TransfersView';
+import { MutationsView } from './components/MutationsView';
+import { ImportExportView } from './components/ImportExportView';
+import { BranchesAccessView } from './components/BranchesAccessView';
+import { ItemFormModal } from './components/ItemFormModal';
+import { StockAdjustModal } from './components/StockAdjustModal';
+import { TransferModal } from './components/TransferModal';
+import { ItemDetailDrawer } from './components/ItemDetailDrawer';
+import { DeleteDataModal } from './components/DeleteDataModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
+
+const NAV_ITEMS: {
+  id: ViewTab;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { id: 'inventory', label: 'Daftar Inventory', icon: Package },
+  { id: 'opname', label: 'Opname / Cek Stok', icon: ClipboardCheck },
+  { id: 'master', label: 'Master Barang', icon: Layers },
+  { id: 'transfers', label: 'Transfer Lokasi', icon: ArrowLeftRight },
+  { id: 'mutations', label: 'Laporan Mutasi', icon: ClipboardList },
+  { id: 'import_export', label: 'Import & Eksport', icon: FileSpreadsheet },
+  { id: 'branches', label: 'Cabang & Akun', icon: Building2 },
+];
+
+const EMPTY_SNAPSHOT: AppSnapshot = {
+  seeded: false,
+  periodLabel: "19 NOV - 11 DES '26",
+  allowInsufficientStockTransfer: false,
+  locations: [],
+  items: [],
+  stockLevels: [],
+  opnameSessions: [],
+  opnameLogs: [],
+  transfers: [],
+  mutations: [],
+  users: [],
+};
+
+export default function App() {
+  const isBrowserOnline = useOnlineStatus();
+  const [isManualOffline, setIsManualOffline] = useState(false);
+
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [snapshot, setSnapshot] = useState<AppSnapshot>(EMPTY_SNAPSHOT);
+  const [dataLoading, setDataLoading] = useState(false);
+  const [pendingCount, setPendingCount] = useState(0);
+
+  const [activeTab, setActiveTab] = useState<ViewTab>('inventory');
+  const [importTargetPreset, setImportTargetPreset] = useState<'location' | 'master'>('location');
+  const [opnamePreset, setOpnamePreset] = useState<{ locationId?: string; checkDate?: string }>({});
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [seeding, setSeeding] = useState(false);
+
+  const [itemModal, setItemModal] = useState<{
+    mode: 'create' | 'edit';
+    item?: InventoryItem;
+  } | null>(null);
+  const [adjustModal, setAdjustModal] = useState<{
+    item: InventoryItem;
+    locationId?: string;
+  } | null>(null);
+  const [transferModalCode, setTransferModalCode] = useState<string | null | undefined>(undefined);
+  const [detailKodeStok, setDetailKodeStok] = useState<string | null>(null);
+  const [deleteModal, setDeleteModal] = useState<{
+    targetItem?: InventoryItem | null;
+    defaultLocationId?: string;
+  } | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const refreshPendingCount = useCallback(async () => {
+    const ops = await listOfflineOps();
+    setPendingCount(ops.length);
+  }, []);
+
+  const refreshSnapshot = useCallback(
+    async (silent = false) => {
+      if (!silent) setDataLoading(true);
+      try {
+        if (isOfflineNow()) {
+          const cached = await loadCachedSnapshot();
+          if (cached) setSnapshot(cached);
+          await refreshPendingCount();
+          return;
+        }
+        const data = await fetchSnapshot();
+        setSnapshot(data);
+        await saveCachedSnapshot(data);
+        await refreshPendingCount();
+      } catch (err) {
+        const cached = await loadCachedSnapshot();
+        if (cached) {
+          setSnapshot(cached);
+        } else if (err instanceof Error) {
+          showToast(err.message);
+        }
+      } finally {
+        if (!silent) setDataLoading(false);
+      }
+    },
+    [refreshPendingCount, showToast]
+  );
+
+  // Sync queued offline actions automatically whenever connectivity is restored
+  useEffect(() => {
+    if (!profile || !isBrowserOnline || isManualOffline) return;
+    let active = true;
+    flushOfflineQueue().then(async ({ syncedCount, failedCount }) => {
+      if (!active) return;
+      if (syncedCount > 0) {
+        showToast(
+          `${syncedCount} perubahan offline berhasil disinkronkan ke server.${
+            failedCount > 0 ? ` (${failedCount} dilewati)` : ''
+          }`
+        );
+      }
+      await refreshSnapshot(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [profile, isBrowserOnline, isManualOffline, refreshSnapshot, showToast]);
+
+  // Initial load + real-time SSE sync after login
+  useEffect(() => {
+    if (!profile) return;
+    void refreshSnapshot(false);
+    const unsubscribe = subscribeLiveEvents(() => {
+      void refreshSnapshot(true);
+    });
+    return unsubscribe;
+  }, [profile, refreshSnapshot]);
+
+  const ledgerByKey = useMemo(() => {
+    const map = new Map<string, StockLedger>();
+    for (const sl of snapshot.stockLevels) {
+      map.set(`${sl.kodeStok}__${sl.locationId}`, sl);
+    }
+    return map;
+  }, [snapshot.stockLevels]);
+
+  const existingCodes = useMemo(
+    () => new Set(snapshot.items.map((i) => i.kodeStok.toUpperCase())),
+    [snapshot.items]
+  );
+
+  const detailItem = useMemo(
+    () => (detailKodeStok ? snapshot.items.find((i) => i.kodeStok === detailKodeStok) || null : null),
+    [detailKodeStok, snapshot.items]
+  );
+
+  const assignedBranchName = useMemo(() => {
+    if (!profile) return '';
+    if (profile.role === 'central_admin') return 'Semua Cabang';
+    const found = snapshot.locations.find((l) => l.id === profile.branchId);
+    return found ? `${found.code} — ${found.name}` : profile.branchId || 'Cabang';
+  }, [profile, snapshot.locations]);
+
+  const handleToggleOfflineMode = async () => {
+    const nextOffline = !isManualOffline;
+    setManualOfflineState(nextOffline);
+    setIsManualOffline(nextOffline);
+    if (nextOffline) {
+      showToast('Mode Offline aktif. Perubahan akan disimpan di antrean lokal hingga online kembali.');
+    } else {
+      const { syncedCount } = await flushOfflineQueue();
+      await refreshSnapshot(true);
+      showToast(
+        syncedCount > 0
+          ? `Online kembali — ${syncedCount} perubahan offline berhasil disinkronkan.`
+          : 'Terhubung kembali ke server.'
+      );
+    }
+  };
+
+  const handleSeedDemo = async () => {
+    setSeeding(true);
+    try {
+      const res = await mutateOrQueue<{ message: string }>({
+        method: 'POST',
+        endpoint: '/api/seed',
+        body: {},
+        label: 'Muat data contoh',
+      });
+      await refreshSnapshot(true);
+      showToast(res.data?.message || 'Data contoh berhasil dimuat.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal memuat data contoh.');
+    } finally {
+      setSeeding(false);
+    }
+  };
+
+  const handleSignOut = () => {
+    setAuthToken(null);
+    setManualOfflineState(false);
+    setIsManualOffline(false);
+    setProfile(null);
+    setSnapshot(EMPTY_SNAPSHOT);
+  };
+
+  const handleMutationDone = async (message: string, optimisticItem?: InventoryItem) => {
+    showToast(message);
+    if (optimisticItem && isOfflineNow()) {
+      setSnapshot((prev) => {
+        const next = { ...prev, items: [...prev.items, optimisticItem] };
+        void saveCachedSnapshot(next);
+        return next;
+      });
+    }
+    await refreshPendingCount();
+    if (!isOfflineNow()) {
+      await refreshSnapshot(true);
+    }
+  };
+
+  if (!profile) {
+    return <LoginScreen onAuthenticated={(user) => setProfile(user)} />;
+  }
+
+  const currentTabMeta = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
+  const isEffectivelyOffline = !isBrowserOnline || isManualOffline;
+
+  const sidebarContent = (
+    <div className="flex flex-col h-full">
+      <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200 shrink-0">
+        <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
+          StokLintas
+        </span>
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen(false)}
+          className="lg:hidden p-1.5 text-slate-500 hover:text-slate-900 rounded-md"
+          aria-label="Tutup menu"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
+        {NAV_ITEMS.map((item) => {
+          const Icon = item.icon;
+          const active = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setActiveTab(item.id);
+                setMobileMenuOpen(false);
+              }}
+              className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                active
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="p-4 border-t border-slate-200 space-y-3 shrink-0">
+        <button
+          type="button"
+          onClick={() => void handleToggleOfflineMode()}
+          className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+            isEffectivelyOffline
+              ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2">
+            {isEffectivelyOffline ? (
+              <CloudOff className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+            ) : (
+              <Cloud className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+            )}
+            {isEffectivelyOffline ? 'Mode Offline Aktif' : 'Terhubung Online'}
+          </span>
+          <span className="text-[11px] underline">
+            {isManualOffline ? 'Sinkron' : 'Uji Offline'}
+          </span>
+        </button>
+
+        <PWAInstallButton />
+
+        <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-slate-900 truncate">
+              {profile.displayName}
+            </div>
+            <div className="text-[11px] text-slate-500 truncate">
+              {ROLE_LABELS[profile.role]} · {assignedBranchName}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleSignOut}
+            title="Keluar akun"
+            aria-label="Keluar akun"
+            className="p-2 text-slate-400 hover:text-slate-900 hover:bg-slate-100 rounded-lg shrink-0"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-50 flex">
+      <aside className="hidden lg:block w-64 bg-white border-r border-slate-200 fixed inset-y-0 left-0 z-30">
+        {sidebarContent}
+      </aside>
+
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-slate-900/40"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <aside className="relative w-64 max-w-[85vw] bg-white h-full border-r border-slate-200 z-10">
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+        <header className="sticky top-0 z-20 h-16 bg-white border-b border-slate-200 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-2 -ml-2 text-slate-600 hover:text-slate-900 rounded-lg"
+              aria-label="Buka navigasi"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="flex items-center gap-2 text-sm min-w-0">
+              <span className="text-slate-400 hidden sm:inline">StokLintas</span>
+              <span className="text-slate-300 hidden sm:inline">/</span>
+              <h1 className="font-semibold text-slate-900 truncate">{currentTabMeta.label}</h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => setItemModal({ mode: 'create' })}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              Input Barang Baru
+            </button>
+          </div>
+        </header>
+
+        {toast && (
+          <div className="px-4 sm:px-6 lg:px-8 pt-4">
+            <div className="flex items-center justify-between gap-4 px-4 py-3 rounded-lg bg-slate-900 text-white text-xs font-medium">
+              <span>{toast}</span>
+              <button
+                type="button"
+                onClick={() => setToast(null)}
+                className="text-slate-400 hover:text-white"
+                aria-label="Tutup notifikasi"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
+          {activeTab === 'inventory' && (
+            <InventoryView
+              items={snapshot.items}
+              locations={snapshot.locations}
+              ledgerByKey={ledgerByKey}
+              opnameSessions={snapshot.opnameSessions || []}
+              profile={profile}
+              loading={dataLoading}
+              seeding={seeding}
+              onSeedDemo={() => void handleSeedDemo()}
+              onOpenNewItem={() => setItemModal({ mode: 'create' })}
+              onOpenDetail={(item) => setDetailKodeStok(item.kodeStok)}
+              onOpenAdjust={(item, locationId) => setAdjustModal({ item, locationId })}
+              onOpenTransfer={(item) => setTransferModalCode(item.kodeStok)}
+              onOpnameSaved={(msg) => void handleMutationDone(msg)}
+              onOpenDeleteData={(locId) => setDeleteModal({ defaultLocationId: locId })}
+              onOpenOpnameView={(locationId, checkDate) => {
+                setOpnamePreset({ locationId, checkDate });
+                setActiveTab('opname');
+              }}
+            />
+          )}
+
+          {activeTab === 'opname' && (
+            <OpnameCheckView
+              items={snapshot.items}
+              locations={snapshot.locations}
+              ledgerByKey={ledgerByKey}
+              opnameSessions={snapshot.opnameSessions || []}
+              opnameLogs={snapshot.opnameLogs || []}
+              profile={profile}
+              initialLocationId={opnamePreset.locationId}
+              initialDate={opnamePreset.checkDate}
+              onOpnameSaved={(msg) => void handleMutationDone(msg)}
+              onBackToInventory={() => setActiveTab('inventory')}
+            />
+          )}
+
+          {activeTab === 'master' && (
+            <MasterCatalogView
+              items={snapshot.items}
+              locations={snapshot.locations}
+              ledgerByKey={ledgerByKey}
+              profile={profile}
+              loading={dataLoading}
+              seeding={seeding}
+              onSeedDemo={() => void handleSeedDemo()}
+              onOpenNewItem={() => setItemModal({ mode: 'create' })}
+              onOpenEditItem={(item) => setItemModal({ mode: 'edit', item })}
+              onOpenDetail={(item) => setDetailKodeStok(item.kodeStok)}
+              onOpenTransfer={(item) => setTransferModalCode(item.kodeStok)}
+              onPhotoUpdated={(msg) => void handleMutationDone(msg)}
+              onOpenDeleteData={() => setDeleteModal({})}
+              onOpenDeleteItem={(item) => setDeleteModal({ targetItem: item })}
+              onOpenImportMaster={() => {
+                setImportTargetPreset('master');
+                setActiveTab('import_export');
+              }}
+            />
+          )}
+
+          {activeTab === 'transfers' && (
+            <TransfersView
+              transfers={snapshot.transfers}
+              locations={snapshot.locations}
+              profile={profile}
+              allowInsufficientStockTransfer={Boolean(snapshot.allowInsufficientStockTransfer)}
+              onToggleInsufficientStock={async (next) => {
+                const res = await mutateOrQueue({
+                  method: 'PATCH',
+                  endpoint: '/api/settings/transfer-policy',
+                  body: { allowInsufficientStockTransfer: next },
+                  label: next
+                    ? 'Aktifkan transfer stok kurang'
+                    : 'Nonaktifkan transfer stok kurang',
+                });
+                await handleMutationDone(
+                  res.queuedOffline
+                    ? 'Perubahan kebijakan transfer masuk antrean offline.'
+                    : next
+                      ? 'Mode transfer saat stok tidak cukup DIAKTIFKAN.'
+                      : 'Mode transfer saat stok tidak cukup DINONAKTIFKAN (wajib stok cukup).'
+                );
+              }}
+              onOpenNewTransfer={() => setTransferModalCode('')}
+            />
+          )}
+
+          {activeTab === 'mutations' && (
+            <MutationsView
+              mutations={snapshot.mutations}
+              locations={snapshot.locations}
+              profile={profile}
+              onCleared={(msg) => void handleMutationDone(msg)}
+            />
+          )}
+
+          {activeTab === 'import_export' && (
+            <ImportExportView
+              items={snapshot.items}
+              locations={snapshot.locations}
+              ledgerByKey={ledgerByKey}
+              mutations={snapshot.mutations}
+              transfers={snapshot.transfers}
+              profile={profile}
+              defaultImportTarget={importTargetPreset}
+              onImportComplete={(msg) => void handleMutationDone(msg)}
+              onOpenDeleteData={(locId) => setDeleteModal({ defaultLocationId: locId })}
+            />
+          )}
+
+          {activeTab === 'branches' && (
+            <BranchesAccessView
+              locations={snapshot.locations}
+              users={snapshot.users}
+              stockLevels={snapshot.stockLevels}
+              periodLabel={snapshot.periodLabel}
+              allowInsufficientStockTransfer={Boolean(snapshot.allowInsufficientStockTransfer)}
+              profile={profile}
+              onToggleInsufficientStock={async (next) => {
+                const res = await mutateOrQueue({
+                  method: 'PATCH',
+                  endpoint: '/api/settings/transfer-policy',
+                  body: { allowInsufficientStockTransfer: next },
+                  label: next
+                    ? 'Aktifkan transfer stok kurang'
+                    : 'Nonaktifkan transfer stok kurang',
+                });
+                await handleMutationDone(
+                  res.queuedOffline
+                    ? 'Perubahan kebijakan transfer masuk antrean offline.'
+                    : next
+                      ? 'Mode transfer saat stok tidak cukup DIAKTIFKAN.'
+                      : 'Mode transfer saat stok tidak cukup DINONAKTIFKAN (wajib stok cukup).'
+                );
+              }}
+              onNotify={(msg) => void handleMutationDone(msg)}
+            />
+          )}
+        </main>
+      </div>
+
+      {itemModal && (
+        <ItemFormModal
+          mode={itemModal.mode}
+          initialItem={itemModal.item}
+          locations={snapshot.locations}
+          existingCodes={existingCodes}
+          profile={profile}
+          onClose={() => setItemModal(null)}
+          onSaved={(msg, optItem) => void handleMutationDone(msg, optItem)}
+        />
+      )}
+
+      {adjustModal && (
+        <StockAdjustModal
+          item={adjustModal.item}
+          locations={snapshot.locations}
+          defaultLocationId={adjustModal.locationId}
+          ledgerByKey={ledgerByKey}
+          profile={profile}
+          onClose={() => setAdjustModal(null)}
+          onSaved={(msg) => void handleMutationDone(msg)}
+        />
+      )}
+
+      {transferModalCode !== undefined && (
+        <TransferModal
+          items={snapshot.items}
+          locations={snapshot.locations}
+          defaultKodeStok={transferModalCode || undefined}
+          ledgerByKey={ledgerByKey}
+          profile={profile}
+          allowInsufficientStockTransfer={Boolean(snapshot.allowInsufficientStockTransfer)}
+          onToggleInsufficientStock={async (next) => {
+            const res = await mutateOrQueue({
+              method: 'PATCH',
+              endpoint: '/api/settings/transfer-policy',
+              body: { allowInsufficientStockTransfer: next },
+              label: next
+                ? 'Aktifkan transfer stok kurang'
+                : 'Nonaktifkan transfer stok kurang',
+            });
+            await handleMutationDone(
+              res.queuedOffline
+                ? 'Perubahan kebijakan transfer masuk antrean offline.'
+                : next
+                  ? 'Mode transfer saat stok tidak cukup DIAKTIFKAN.'
+                  : 'Mode transfer saat stok tidak cukup DINONAKTIFKAN (wajib stok cukup).'
+            );
+          }}
+          onClose={() => setTransferModalCode(undefined)}
+          onSaved={(msg) => void handleMutationDone(msg)}
+        />
+      )}
+
+      {detailItem && (
+        <ItemDetailDrawer
+          item={detailItem}
+          locations={snapshot.locations}
+          ledgerByKey={ledgerByKey}
+          mutations={snapshot.mutations}
+          profile={profile}
+          onClose={() => setDetailKodeStok(null)}
+          onEditItem={(item) => {
+            setDetailKodeStok(null);
+            setItemModal({ mode: 'edit', item });
+          }}
+          onAdjustStock={(item, locId) => setAdjustModal({ item, locationId: locId })}
+          onTransferItem={(item) => setTransferModalCode(item.kodeStok)}
+        />
+      )}
+
+      {deleteModal && (
+        <DeleteDataModal
+          targetItem={deleteModal.targetItem}
+          defaultLocationId={deleteModal.defaultLocationId}
+          locations={snapshot.locations}
+          items={snapshot.items}
+          stockLevels={snapshot.stockLevels}
+          opnameSessions={snapshot.opnameSessions || []}
+          profile={profile}
+          onClose={() => setDeleteModal(null)}
+          onDeleted={(msg) => void handleMutationDone(msg)}
+        />
+      )}
+
+      <OfflineIndicator
+        isBrowserOnline={isBrowserOnline}
+        isManualOffline={isManualOffline}
+        hasPendingWrites={pendingCount > 0}
+        onReconnect={() => void handleToggleOfflineMode()}
+      />
+    </div>
+  );
+}

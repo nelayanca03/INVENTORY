@@ -1,0 +1,295 @@
+import React, { useMemo, useState } from 'react';
+import { ArrowRight, X } from 'lucide-react';
+import {
+  SCHEMA_LIMITS,
+  computeSaldoAkhir,
+  type InventoryItem,
+  type LocationDoc,
+  type MutationType,
+  type StockLedger,
+  type UserProfile,
+} from '../types';
+import { mutateOrQueue } from '../lib/apiClient';
+import { ItemPhoto } from './ItemPhoto';
+
+interface StockAdjustModalProps {
+  item: InventoryItem;
+  locations: LocationDoc[];
+  defaultLocationId?: string;
+  ledgerByKey: Map<string, StockLedger>;
+  profile: UserProfile;
+  onClose: () => void;
+  onSaved: (message: string) => void;
+}
+
+type AdjustMode = Extract<
+  MutationType,
+  | 'stock_in'
+  | 'bt_retur'
+  | 'costing_pecah'
+  | 'costing_rusak'
+  | 'costing_pemakaian'
+  | 'costing_lainnya'
+  | 'opname'
+>;
+
+const ADJUST_OPTIONS: { id: AdjustMode; label: string; group: string }[] = [
+  { id: 'stock_in', label: 'Barang Masuk (+)', group: 'Masuk' },
+  { id: 'opname', label: 'Opname Fisik (=)', group: 'Opname' },
+  { id: 'bt_retur', label: 'BT Retur (-)', group: 'Retur' },
+  { id: 'costing_pecah', label: 'Costing · Pecah (-)', group: 'Costing' },
+  { id: 'costing_rusak', label: 'Costing · Rusak (-)', group: 'Costing' },
+  { id: 'costing_pemakaian', label: 'Costing · Pemakaian (-)', group: 'Costing' },
+  { id: 'costing_lainnya', label: 'Costing · Lainnya (-)', group: 'Costing' },
+];
+
+export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
+  item,
+  locations,
+  defaultLocationId,
+  ledgerByKey,
+  profile,
+  onClose,
+  onSaved,
+}) => {
+  const manageableLocations = useMemo(
+    () =>
+      locations.filter(
+        (loc) => loc.active && (profile.role === 'central_admin' || loc.id === profile.branchId)
+      ),
+    [locations, profile.role, profile.branchId]
+  );
+
+  const initialLocId =
+    (defaultLocationId && manageableLocations.some((l) => l.id === defaultLocationId)
+      ? defaultLocationId
+      : manageableLocations[0]?.id) || '';
+
+  const [locationId, setLocationId] = useState(initialLocId);
+  const [mode, setMode] = useState<AdjustMode>('stock_in');
+  const [amount, setAmount] = useState('');
+  const [referenceCode, setReferenceCode] = useState('');
+  const [notes, setNotes] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const ledger = ledgerByKey.get(`${item.kodeStok}__${locationId}`);
+  const currentSaldo = computeSaldoAkhir(ledger);
+  const currentFisik = ledger?.fisik ?? 0;
+  const parsedAmount = Math.max(0, Math.round(Number(amount || 0)));
+
+  const projectedValue = useMemo(() => {
+    if (!amount) return mode === 'opname' ? currentFisik : currentSaldo;
+    if (mode === 'stock_in') return currentSaldo + parsedAmount;
+    if (mode === 'opname') return parsedAmount;
+    return currentSaldo - parsedAmount;
+  }, [amount, currentFisik, currentSaldo, mode, parsedAmount]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (!locationId) {
+      setError('Tidak ada lokasi cabang yang dapat diakses akun Anda.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await mutateOrQueue({
+        method: 'POST',
+        endpoint: '/api/stock/adjust',
+        body: {
+          kodeStok: item.kodeStok,
+          locationId,
+          mode,
+          amount: Number(amount),
+          referenceCode: referenceCode.trim(),
+          notes: notes.trim(),
+        },
+        label: `Input stok ${item.kodeStok}`,
+      });
+
+      const locName = locations.find((l) => l.id === locationId)?.code || locationId;
+      onSaved(
+        res.queuedOffline
+          ? `Mutasi ${item.kodeStok} (${locName}) disimpan ke antrean offline.`
+          : `Stok ${item.kodeStok} di ${locName} berhasil diperbarui.`
+      );
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal memperbarui stok.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+      <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
+          <h2 className="text-base font-semibold text-slate-900">
+            Input Stok, Costing &amp; Opname
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100"
+            aria-label="Tutup"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="p-6 space-y-5">
+          <div className="flex items-center gap-3.5 pb-4 border-b border-slate-100">
+            <ItemPhoto
+              photoUrl={item.photoUrl}
+              alt={item.name}
+              sku={item.kodeStok}
+              className="w-16 h-12 rounded-lg shrink-0"
+            />
+            <div className="min-w-0">
+              <div className="font-mono text-xs font-semibold text-blue-700">{item.kodeStok}</div>
+              <div className="text-sm font-semibold text-slate-900 truncate">{item.name}</div>
+              <div className="text-xs text-slate-500 mt-0.5">
+                {item.category} · Satuan {item.unit}
+              </div>
+            </div>
+          </div>
+
+          {error && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800">
+              {error}
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1.5">
+              Lokasi Penyimpanan
+            </label>
+            <select
+              value={locationId}
+              onChange={(e) => setLocationId(e.target.value)}
+              disabled={manageableLocations.length <= 1}
+              className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg disabled:bg-slate-50"
+            >
+              {manageableLocations.map((loc) => {
+                const l = ledgerByKey.get(`${item.kodeStok}__${loc.id}`);
+                return (
+                  <option key={loc.id} value={loc.id}>
+                    {loc.code} — {loc.name} (Saldo: {computeSaldoAkhir(l)} | Fisik: {l?.fisik ?? 0})
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1.5">
+              Kolom Pencatatan Daftar Inventory
+            </label>
+            <select
+              value={mode}
+              onChange={(e) => setMode(e.target.value as AdjustMode)}
+              className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
+            >
+              {ADJUST_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                {mode === 'opname'
+                  ? `Jumlah Fisik Aktual (${item.unit})`
+                  : `Jumlah (${item.unit})`}
+              </label>
+              <input
+                type="number"
+                required
+                min={mode === 'opname' ? 0 : 1}
+                max={SCHEMA_LIMITS.maxQty}
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                placeholder="0"
+                className="w-full px-3 py-2 text-base font-mono tabular-nums font-medium border border-slate-200 rounded-lg"
+              />
+            </div>
+
+            <div className="px-3.5 py-2 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between">
+              <div>
+                <div className="text-[11px] text-slate-500">
+                  {mode === 'opname' ? 'Fisik Sebelum' : 'Saldo Akhir'}
+                </div>
+                <div className="text-sm font-mono tabular-nums font-semibold text-slate-900">
+                  {mode === 'opname' ? currentFisik : currentSaldo}
+                </div>
+              </div>
+              <ArrowRight className="w-4 h-4 text-slate-400" />
+              <div className="text-right">
+                <div className="text-[11px] text-slate-500">
+                  {mode === 'opname' ? 'Fisik Baru' : 'Saldo Baru'}
+                </div>
+                <div
+                  className={`text-sm font-mono tabular-nums font-semibold ${
+                    projectedValue < 0 ? 'text-red-600' : 'text-slate-900'
+                  }`}
+                >
+                  {projectedValue} {item.unit}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                No. Referensi (Opsional)
+              </label>
+              <input
+                type="text"
+                value={referenceCode}
+                onChange={(e) => setReferenceCode(e.target.value)}
+                maxLength={SCHEMA_LIMITS.referenceCodeMax}
+                placeholder="Misal: PO-001 / OPN-12"
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">Catatan</label>
+              <input
+                type="text"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                maxLength={SCHEMA_LIMITS.notesMax}
+                placeholder="Keterangan mutasi..."
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-200">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+            >
+              Batal
+            </button>
+            <button
+              type="submit"
+              disabled={submitting || projectedValue < 0 || amount === ''}
+              className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50"
+            >
+              {submitting ? 'Menyimpan...' : 'Simpan Pencatatan'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};

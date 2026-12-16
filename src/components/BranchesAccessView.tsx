@@ -1,0 +1,852 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Building2,
+  KeyRound,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  UserPlus,
+  X,
+} from 'lucide-react';
+import {
+  ROLE_LABELS,
+  SCHEMA_LIMITS,
+  computeSaldoAkhir,
+  type LocationDoc,
+  type StockLedger,
+  type UserProfile,
+  type UserRole,
+} from '../types';
+import { mutateOrQueue } from '../lib/apiClient';
+
+interface BranchesAccessViewProps {
+  locations: LocationDoc[];
+  users: UserProfile[];
+  stockLevels: StockLedger[];
+  periodLabel: string;
+  allowInsufficientStockTransfer: boolean;
+  profile: UserProfile;
+  onToggleInsufficientStock: (next: boolean) => Promise<void>;
+  onNotify: (message: string) => void;
+}
+
+export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
+  locations,
+  users,
+  stockLevels,
+  periodLabel,
+  allowInsufficientStockTransfer,
+  profile,
+  onToggleInsufficientStock,
+  onNotify,
+}) => {
+  const isCentral = profile.role === 'central_admin';
+
+  // Period label editor & transfer policy toggle
+  const [periodInput, setPeriodInput] = useState(periodLabel);
+  const [savingPeriod, setSavingPeriod] = useState(false);
+  const [savingTransferPolicy, setSavingTransferPolicy] = useState(false);
+
+  // Add Location form
+  const [showAddLoc, setShowAddLoc] = useState(false);
+  const [locCode, setLocCode] = useState('');
+  const [locName, setLocName] = useState('');
+  const [locCity, setLocCity] = useState('');
+  const [locAddress, setLocAddress] = useState('');
+  const [savingLoc, setSavingLoc] = useState(false);
+  const [locError, setLocError] = useState<string | null>(null);
+
+  // Add User Account form (Central Admin only)
+  const [showAddUser, setShowAddUser] = useState(false);
+  const [newUserId, setNewUserId] = useState('');
+  const [newDisplayName, setNewDisplayName] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [newRole, setNewRole] = useState<UserRole>('branch_staff');
+  const [newBranchId, setNewBranchId] = useState(locations[0]?.id || '');
+  const [savingUser, setSavingUser] = useState(false);
+  const [userError, setUserError] = useState<string | null>(null);
+
+  // Reset password inline modal state
+  const [resetUserId, setResetUserId] = useState<string | null>(null);
+  const [resetPassword, setResetPassword] = useState('');
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
+
+  // Delete location confirmation modal state
+  const [deleteTargetLoc, setDeleteTargetLoc] = useState<LocationDoc | null>(null);
+  const [deletingLoc, setDeletingLoc] = useState(false);
+  const [deleteLocError, setDeleteLocError] = useState<string | null>(null);
+
+  const unitTotalsByLocation = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const l of stockLevels) {
+      map.set(l.locationId, (map.get(l.locationId) ?? 0) + computeSaldoAkhir(l));
+    }
+    return map;
+  }, [stockLevels]);
+
+  const handleSavePeriod = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!periodInput.trim()) return;
+    setSavingPeriod(true);
+    try {
+      await mutateOrQueue({
+        method: 'PATCH',
+        endpoint: '/api/settings/period',
+        body: { periodLabel: periodInput.trim() },
+        label: 'Ubah periode inventory',
+      });
+      onNotify(`Periode Daftar Inventory diperbarui menjadi "${periodInput.trim()}".`);
+    } finally {
+      setSavingPeriod(false);
+    }
+  };
+
+  const handleCreateLocation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocError(null);
+    setSavingLoc(true);
+    try {
+      const res = await mutateOrQueue({
+        method: 'POST',
+        endpoint: '/api/locations',
+        body: {
+          code: locCode.trim().toUpperCase(),
+          name: locName.trim(),
+          city: locCity.trim(),
+          address: locAddress.trim(),
+        },
+        label: `Tambah lokasi ${locCode}`,
+      });
+      setLocCode('');
+      setLocName('');
+      setLocCity('');
+      setLocAddress('');
+      setShowAddLoc(false);
+      onNotify(
+        res.queuedOffline
+          ? `Lokasi baru "${locName}" disimpan ke antrean offline.`
+          : `Lokasi baru "${locName}" berhasil ditambahkan.`
+      );
+    } catch (err) {
+      setLocError(err instanceof Error ? err.message : 'Gagal menambahkan lokasi.');
+    } finally {
+      setSavingLoc(false);
+    }
+  };
+
+  const handleToggleLocation = async (loc: LocationDoc) => {
+    try {
+      await mutateOrQueue({
+        method: 'PATCH',
+        endpoint: `/api/locations/${encodeURIComponent(loc.id)}`,
+        body: { active: !loc.active },
+        label: `Ubah status lokasi ${loc.code}`,
+      });
+      onNotify(`Status lokasi ${loc.name} diperbarui.`);
+    } catch (err) {
+      setLocError(err instanceof Error ? err.message : 'Gagal memperbarui lokasi.');
+    }
+  };
+
+  const handleConfirmDeleteLocation = async () => {
+    if (!deleteTargetLoc) return;
+    setDeletingLoc(true);
+    setDeleteLocError(null);
+    try {
+      const res = await mutateOrQueue<{
+        deletedLocationName?: string;
+        reassignedUsersCount?: number;
+        fallbackLocationName?: string;
+      }>({
+        method: 'POST',
+        endpoint: `/api/locations/${encodeURIComponent(deleteTargetLoc.id)}/delete`,
+        body: {},
+        label: `Hapus lokasi ${deleteTargetLoc.code}`,
+      });
+      const targetName = deleteTargetLoc.name;
+      setDeleteTargetLoc(null);
+      if (res.queuedOffline) {
+        onNotify(`Penghapusan lokasi "${targetName}" masuk antrean offline.`);
+      } else {
+        const reassigned = res.data?.reassignedUsersCount ?? 0;
+        const extra =
+          reassigned > 0 && res.data?.fallbackLocationName
+            ? ` ${reassigned} akun cabang dipindahkan ke ${res.data.fallbackLocationName}.`
+            : '';
+        onNotify(`Lokasi "${targetName}" berhasil dihapus.${extra}`);
+      }
+    } catch (err) {
+      setDeleteLocError(err instanceof Error ? err.message : 'Gagal menghapus lokasi.');
+    } finally {
+      setDeletingLoc(false);
+    }
+  };
+
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setUserError(null);
+    setSavingUser(true);
+    try {
+      await mutateOrQueue({
+        method: 'POST',
+        endpoint: '/api/users',
+        body: {
+          id: newUserId.trim().toLowerCase(),
+          displayName: newDisplayName.trim(),
+          password: newPassword,
+          role: newRole,
+          branchId: newRole === 'central_admin' ? '' : newBranchId || locations[0]?.id || '',
+        },
+        label: `Buat akun ${newUserId}`,
+      });
+      onNotify(`Akun "${newUserId.trim().toLowerCase()}" berhasil dibuat.`);
+      setNewUserId('');
+      setNewDisplayName('');
+      setNewPassword('');
+      setNewRole('branch_staff');
+      setShowAddUser(false);
+    } catch (err) {
+      setUserError(err instanceof Error ? err.message : 'Gagal membuat akun baru.');
+    } finally {
+      setSavingUser(false);
+    }
+  };
+
+  const handleUpdateUser = async (
+    targetId: string,
+    patch: { role?: UserRole; branchId?: string; active?: boolean; password?: string }
+  ) => {
+    setBusyUserId(targetId);
+    setUserError(null);
+    try {
+      await mutateOrQueue({
+        method: 'PATCH',
+        endpoint: `/api/users/${encodeURIComponent(targetId)}`,
+        body: patch,
+        label: `Ubah akun ${targetId}`,
+      });
+      onNotify(`Data akun "${targetId}" berhasil diperbarui.`);
+      if (patch.password) {
+        setResetUserId(null);
+        setResetPassword('');
+      }
+    } catch (err) {
+      setUserError(err instanceof Error ? err.message : 'Gagal memperbarui akun.');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Admin System Settings: Period Label & Transfer Policy */}
+      {isCentral && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">Periode Daftar Inventory</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Ditampilkan pada judul tabel Daftar Inventory dan laporan periode.
+              </p>
+            </div>
+            <form onSubmit={handleSavePeriod} className="flex items-center gap-2 shrink-0">
+              <input
+                type="text"
+                value={periodInput}
+                onChange={(e) => setPeriodInput(e.target.value)}
+                maxLength={60}
+                className="px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg w-44"
+              />
+              <button
+                type="submit"
+                disabled={savingPeriod}
+                className="px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+              >
+                Simpan
+              </button>
+            </form>
+          </section>
+
+          <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Transfer Saat Stok Tidak Cukup
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Izinkan input transfer antar lokasi walaupun stok di lokasi asal kosong atau tidak
+                mencukupi.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={allowInsufficientStockTransfer}
+              disabled={savingTransferPolicy}
+              onClick={async () => {
+                setSavingTransferPolicy(true);
+                try {
+                  await onToggleInsufficientStock(!allowInsufficientStockTransfer);
+                } finally {
+                  setSavingTransferPolicy(false);
+                }
+              }}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors shrink-0 self-start sm:self-auto whitespace-nowrap disabled:opacity-50 ${
+                allowInsufficientStockTransfer
+                  ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <span
+                className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                  allowInsufficientStockTransfer ? 'bg-amber-600' : 'bg-slate-300'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                    allowInsufficientStockTransfer ? 'translate-x-3.5' : 'translate-x-0.5'
+                  }`}
+                />
+              </span>
+              {savingTransferPolicy
+                ? 'Menyimpan...'
+                : allowInsufficientStockTransfer
+                  ? 'Aktif'
+                  : 'Nonaktif'}
+            </button>
+          </section>
+        </div>
+      )}
+
+      {/* Locations Management */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              Lokasi Gudang &amp; Cabang ({locations.length})
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Daftar lokasi penyimpanan stok lintas cabang.
+            </p>
+          </div>
+          {isCentral && (
+            <button
+              type="button"
+              onClick={() => setShowAddLoc((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Tambah Lokasi
+            </button>
+          )}
+        </div>
+
+        {showAddLoc && isCentral && (
+          <form
+            onSubmit={handleCreateLocation}
+            className="p-6 bg-slate-50/70 border-b border-slate-200 space-y-4"
+          >
+            {locError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-800">
+                {locError}
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Kode Lokasi *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={locCode}
+                  onChange={(e) => setLocCode(e.target.value.toUpperCase())}
+                  maxLength={SCHEMA_LIMITS.locationCodeMax}
+                  placeholder="LOC-03"
+                  className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Nama Lokasi / Cabang *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={locName}
+                  onChange={(e) => setLocName(e.target.value)}
+                  maxLength={SCHEMA_LIMITS.locationNameMax}
+                  placeholder="Lokasi 3 — Cabang Cemara"
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Kota</label>
+                <input
+                  type="text"
+                  value={locCity}
+                  onChange={(e) => setLocCity(e.target.value)}
+                  maxLength={SCHEMA_LIMITS.cityMax}
+                  placeholder="Medan"
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-3 items-end">
+              <div className="flex-1 w-full">
+                <label className="block text-xs font-medium text-slate-700 mb-1">Alamat</label>
+                <input
+                  type="text"
+                  value={locAddress}
+                  onChange={(e) => setLocAddress(e.target.value)}
+                  maxLength={SCHEMA_LIMITS.addressMax}
+                  placeholder="Alamat gudang..."
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowAddLoc(false)}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingLoc}
+                  className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg disabled:opacity-50"
+                >
+                  {savingLoc ? 'Menyimpan...' : 'Simpan Lokasi'}
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        <div className="divide-y divide-slate-100">
+          {locations.map((loc) => (
+            <div
+              key={loc.id}
+              className="px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/70"
+            >
+              <div className="flex items-start gap-3.5 min-w-0">
+                <div className="w-9 h-9 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0 mt-0.5">
+                  <Building2 className="w-4 h-4 text-slate-600" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-xs font-semibold text-blue-700">
+                      {loc.code}
+                    </span>
+                    <span className="text-sm font-semibold text-slate-900 truncate">
+                      {loc.name}
+                    </span>
+                  </div>
+                  <div className="text-xs text-slate-500 mt-0.5">
+                    {loc.city || '—'}
+                    {loc.address ? ` · ${loc.address}` : ''}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-5 shrink-0">
+                <div className="text-right">
+                  <div className="font-mono tabular-nums text-sm font-semibold text-slate-900">
+                    {(unitTotalsByLocation.get(loc.id) ?? 0).toLocaleString('id-ID')}
+                  </div>
+                  <div className="text-[11px] text-slate-500">Total Saldo</div>
+                </div>
+                <span
+                  className={`text-xs font-medium ${
+                    loc.active ? 'text-emerald-700' : 'text-slate-400'
+                  }`}
+                >
+                  {loc.active ? 'Aktif' : 'Nonaktif'}
+                </span>
+                {isCentral && (
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleLocation(loc)}
+                      className="px-2.5 py-1 text-xs font-medium text-slate-600 border border-slate-200 rounded-md hover:bg-slate-100"
+                    >
+                      {loc.active ? 'Nonaktifkan' : 'Aktifkan'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={locations.length <= 1}
+                      onClick={() => {
+                        setDeleteLocError(null);
+                        setDeleteTargetLoc(loc);
+                      }}
+                      title={
+                        locations.length <= 1
+                          ? 'Minimal harus ada 1 lokasi tersisa'
+                          : `Hapus lokasi ${loc.name}`
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-md hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Hapus
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Admin-Only Account & Branch Access Management */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              Akun Pengguna &amp; Level Akses Cabang
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Hanya Admin Pusat yang dapat membuat akun ID &amp; password serta menetapkan cabang.
+            </p>
+          </div>
+          {isCentral ? (
+            <button
+              type="button"
+              onClick={() => setShowAddUser((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              Buat Akun Baru
+            </button>
+          ) : (
+            <ShieldCheck className="w-5 h-5 text-slate-400 shrink-0" />
+          )}
+        </div>
+
+        {showAddUser && isCentral && (
+          <form
+            onSubmit={handleCreateUser}
+            className="p-6 bg-slate-50/70 border-b border-slate-200 space-y-4"
+          >
+            {userError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-800">
+                {userError}
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">ID Login *</label>
+                <input
+                  type="text"
+                  required
+                  value={newUserId}
+                  onChange={(e) => setNewUserId(e.target.value)}
+                  placeholder="staf_loc1"
+                  className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Nama Lengkap *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newDisplayName}
+                  onChange={(e) => setNewDisplayName(e.target.value)}
+                  placeholder="Budi Santoso"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Password (min. 6) *
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="••••••"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Level Akses</label>
+                <select
+                  value={newRole}
+                  onChange={(e) => setNewRole(e.target.value as UserRole)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                >
+                  <option value="branch_staff">Staf Cabang</option>
+                  <option value="branch_admin">Admin Cabang</option>
+                  <option value="central_admin">Admin Pusat</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Lokasi Cabang
+                </label>
+                <select
+                  value={newBranchId}
+                  disabled={newRole === 'central_admin'}
+                  onChange={(e) => setNewBranchId(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg disabled:bg-slate-100"
+                >
+                  {newRole === 'central_admin' ? (
+                    <option value="">Semua Cabang</option>
+                  ) : (
+                    locations.map((loc) => (
+                      <option key={loc.id} value={loc.id}>
+                        {loc.code} — {loc.name}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAddUser(false)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={savingUser}
+                className="px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50"
+              >
+                {savingUser ? 'Membuat Akun...' : 'Simpan Akun Baru'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {!isCentral ? (
+          <div className="p-6 space-y-2 text-sm text-slate-700">
+            <div className="font-semibold text-slate-900">
+              ID: <span className="font-mono">{profile.id}</span> · {profile.displayName} (
+              {ROLE_LABELS[profile.role]})
+            </div>
+            <p className="text-xs text-slate-600">
+              Cabang penugasan:{' '}
+              <strong>
+                {locations.find((l) => l.id === profile.branchId)?.name || profile.branchId}
+              </strong>
+              . Penambahan akun baru atau pergantian cabang hanya dapat dilakukan oleh Admin Pusat.
+            </p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            {userError && !showAddUser && (
+              <div className="m-4 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-800">
+                {userError}
+              </div>
+            )}
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
+                  <th className="py-3 px-6">ID &amp; Nama</th>
+                  <th className="py-3 px-4">Level Akses</th>
+                  <th className="py-3 px-4">Cabang</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4 text-right">Aksi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-sm">
+                {users.map((u) => {
+                  const isSelf = u.id === profile.id;
+                  return (
+                    <tr key={u.id} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-6">
+                        <div className="font-medium text-slate-900">
+                          {u.displayName} {isSelf ? '(Anda)' : ''}
+                        </div>
+                        <div className="font-mono text-xs text-slate-500">ID: {u.id}</div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <select
+                          value={u.role}
+                          disabled={busyUserId === u.id || isSelf}
+                          onChange={(e) =>
+                            void handleUpdateUser(u.id, {
+                              role: e.target.value as UserRole,
+                              branchId:
+                                e.target.value === 'central_admin'
+                                  ? ''
+                                  : u.branchId || locations[0]?.id || '',
+                            })
+                          }
+                          aria-label={`Level akses ${u.id}`}
+                          className="px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 rounded-lg disabled:bg-slate-50"
+                        >
+                          <option value="central_admin">Admin Pusat</option>
+                          <option value="branch_admin">Admin Cabang</option>
+                          <option value="branch_staff">Staf Cabang</option>
+                        </select>
+                      </td>
+                      <td className="py-3 px-4">
+                        {u.role === 'central_admin' ? (
+                          <span className="text-xs text-slate-500">Semua Cabang</span>
+                        ) : (
+                          <select
+                            value={u.branchId}
+                            disabled={busyUserId === u.id}
+                            onChange={(e) =>
+                              void handleUpdateUser(u.id, { branchId: e.target.value })
+                            }
+                            aria-label={`Cabang ${u.id}`}
+                            className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                          >
+                            {locations.map((loc) => (
+                              <option key={loc.id} value={loc.id}>
+                                {loc.code} — {loc.name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-xs font-medium">
+                        <span className={u.active ? 'text-emerald-700' : 'text-red-600'}>
+                          {u.active ? 'Aktif' : 'Nonaktif'}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setResetUserId(resetUserId === u.id ? null : u.id);
+                              setResetPassword('');
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-200 rounded-md hover:bg-slate-100"
+                          >
+                            <KeyRound className="w-3 h-3" />
+                            Reset Sandi
+                          </button>
+                          {!isSelf && (
+                            <button
+                              type="button"
+                              disabled={busyUserId === u.id}
+                              onClick={() => void handleUpdateUser(u.id, { active: !u.active })}
+                              className="px-2.5 py-1 text-xs font-medium text-slate-600 border border-slate-200 rounded-md hover:bg-slate-100"
+                            >
+                              {u.active ? 'Nonaktifkan' : 'Aktifkan'}
+                            </button>
+                          )}
+                        </div>
+                        {resetUserId === u.id && (
+                          <div className="mt-2 flex items-center justify-end gap-1.5">
+                            <input
+                              type="password"
+                              minLength={6}
+                              value={resetPassword}
+                              onChange={(e) => setResetPassword(e.target.value)}
+                              placeholder="Sandi baru (min. 6)"
+                              className="px-2.5 py-1 text-xs border border-slate-200 rounded-md w-36"
+                            />
+                            <button
+                              type="button"
+                              disabled={resetPassword.length < 6 || busyUserId === u.id}
+                              onClick={() =>
+                                void handleUpdateUser(u.id, { password: resetPassword })
+                              }
+                              className="px-2.5 py-1 text-xs font-medium text-white bg-blue-600 rounded-md disabled:opacity-50"
+                            >
+                              Simpan
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Delete Location Confirmation Modal (Admin Pusat Only) */}
+      {deleteTargetLoc && isCentral && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4"
+          onClick={() => !deletingLoc && setDeleteTargetLoc(null)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-xl max-w-md w-full shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-600" />
+                <h3 className="text-sm font-semibold text-slate-900">Hapus Lokasi</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => !deletingLoc && setDeleteTargetLoc(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-md"
+                aria-label="Tutup"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="text-sm text-slate-700">
+                Anda akan menghapus lokasi{' '}
+                <strong className="text-slate-900">
+                  [{deleteTargetLoc.code}] {deleteTargetLoc.name}
+                </strong>
+                .
+              </div>
+
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-3 text-xs text-red-800 space-y-1">
+                <p className="font-semibold">
+                  Stok lokasi ({(unitTotalsByLocation.get(deleteTargetLoc.id) ?? 0).toLocaleString('id-ID')}{' '}
+                  unit) dan sesi opname di lokasi ini akan ikut terhapus permanen.
+                </p>
+                <p className="text-red-700">
+                  Data Master Barang dan stok di lokasi lain tetap aman.
+                  {users.filter(
+                    (u) => u.role !== 'central_admin' && u.branchId === deleteTargetLoc.id
+                  ).length > 0 &&
+                    ` Akun cabang yang terhubung akan otomatis dipindahkan ke lokasi aktif lainnya.`}
+                </p>
+              </div>
+
+              {deleteLocError && (
+                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                  {deleteLocError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deletingLoc}
+                  onClick={() => setDeleteTargetLoc(null)}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingLoc}
+                  onClick={() => void handleConfirmDeleteLocation()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {deletingLoc ? 'Menghapus...' : 'Hapus Lokasi Permanen'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
