@@ -29,6 +29,7 @@ interface StoredUser {
   displayName: string;
   role: UserRole;
   branchId: string;
+  allowedLocationIds?: string[];
   active: boolean;
   passwordSalt: string;
   passwordHash: string;
@@ -41,6 +42,7 @@ interface PublicUser {
   displayName: string;
   role: UserRole;
   branchId: string;
+  allowedLocationIds: string[];
   active: boolean;
   createdAt: string;
   updatedAt: string;
@@ -52,6 +54,7 @@ interface LocationRecord {
   name: string;
   city: string;
   address: string;
+  sections?: string[];
   active: boolean;
   createdBy: string;
   createdAt: string;
@@ -257,6 +260,46 @@ function sanitizeLocationCode(raw: unknown): string {
     .slice(0, 32);
 }
 
+function sanitizeLocationSections(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const entry of raw) {
+    const clean = String(entry ?? '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .slice(0, 60);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(clean);
+    if (result.length >= 50) break;
+  }
+  return result;
+}
+
+function resolveAllowedLocationIds(u: {
+  role: UserRole;
+  branchId?: string;
+  allowedLocationIds?: string[];
+}): string[] {
+  if (u.role === 'central_admin') return [];
+  if (Array.isArray(u.allowedLocationIds)) {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const id of u.allowedLocationIds) {
+      const clean = String(id ?? '').trim().slice(0, 64);
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+    }
+    return out;
+  }
+  const legacy = String(u.branchId ?? '').trim().slice(0, 64);
+  return legacy ? [legacy] : [];
+}
+
 function sanitizePhotoUrl(raw: unknown): string {
   const val = String(raw ?? '').trim().slice(0, 500);
   if (!val) return '';
@@ -388,11 +431,13 @@ function verifyPassword(password: string, salt: string, expectedHash: string): b
 }
 
 function toPublicUser(u: StoredUser): PublicUser {
+  const allowedLocationIds = resolveAllowedLocationIds(u);
   return {
     id: u.id,
     displayName: u.displayName,
     role: u.role,
-    branchId: u.branchId,
+    branchId: allowedLocationIds[0] || '',
+    allowedLocationIds,
     active: u.active,
     createdAt: u.createdAt,
     updatedAt: u.updatedAt,
@@ -748,6 +793,7 @@ function resolveUserById(userId: string): PublicUser | null {
       displayName: 'Admin Pusat',
       role: 'central_admin',
       branchId: '',
+      allowedLocationIds: [],
       active: true,
       createdAt: now,
       updatedAt: now,
@@ -787,7 +833,9 @@ function requireCentralAdmin(req: AuthenticatedRequest, res: Response, next: Nex
 }
 
 function canManageLocation(user: PublicUser, locationId: string): boolean {
-  return user.role === 'central_admin' || user.branchId === locationId;
+  if (user.role === 'central_admin') return true;
+  if (!locationId) return false;
+  return resolveAllowedLocationIds(user).includes(locationId);
 }
 
 // =============================================================================
@@ -855,6 +903,7 @@ async function startServer(): Promise<void> {
       displayName,
       role: 'central_admin',
       branchId: '',
+      allowedLocationIds: [],
       active: true,
       passwordSalt: salt,
       passwordHash: hash,
@@ -955,7 +1004,11 @@ async function startServer(): Promise<void> {
       hasCustomMasterDeletePassword: Boolean(
         store.masterDeletePasswordSalt && store.masterDeletePasswordHash
       ),
-      locations: store.locations,
+      currentUser: req.user,
+      locations: store.locations.map((l) => ({
+        ...l,
+        sections: Array.isArray(l.sections) ? l.sections : [],
+      })),
       items: store.items.map(withCatalogPhoto),
       stockLevels: store.stockLevels,
       opnameSessions: store.opnameSessions.slice(0, 365),
@@ -972,7 +1025,6 @@ async function startServer(): Promise<void> {
     const displayName = String(req.body?.displayName ?? '').trim().slice(0, 100);
     const password = String(req.body?.password ?? '');
     const role = req.body?.role as UserRole;
-    const branchId = role === 'central_admin' ? '' : String(req.body?.branchId ?? '').trim().slice(0, 64);
 
     if (userId.length < 3) {
       res.status(400).json({ error: 'ID akun minimal 3 karakter.' });
@@ -994,10 +1046,27 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Level akses tidak valid.' });
       return;
     }
-    if (role !== 'central_admin' && !store.locations.some((l) => l.id === branchId)) {
-      res.status(400).json({ error: 'Pilih lokasi cabang yang valid untuk akun cabang.' });
-      return;
+
+    const validLocIds = new Set(store.locations.map((l) => l.id));
+    let allowedLocationIds: string[] = [];
+    if (role !== 'central_admin') {
+      if (Array.isArray(req.body?.allowedLocationIds)) {
+        const seen = new Set<string>();
+        for (const rawId of req.body.allowedLocationIds as unknown[]) {
+          const clean = String(rawId ?? '').trim().slice(0, 64);
+          if (clean && validLocIds.has(clean) && !seen.has(clean)) {
+            seen.add(clean);
+            allowedLocationIds.push(clean);
+          }
+        }
+      } else if (typeof req.body?.branchId === 'string' && req.body.branchId.trim()) {
+        const clean = req.body.branchId.trim().slice(0, 64);
+        if (validLocIds.has(clean)) {
+          allowedLocationIds = [clean];
+        }
+      }
     }
+    const branchId = allowedLocationIds[0] || '';
 
     const now = new Date().toISOString();
     const { salt, hash } = hashPassword(password);
@@ -1006,6 +1075,7 @@ async function startServer(): Promise<void> {
       displayName,
       role,
       branchId,
+      allowedLocationIds,
       active: true,
       passwordSalt: salt,
       passwordHash: hash,
@@ -1031,12 +1101,6 @@ async function startServer(): Promise<void> {
         : target.displayName;
     const nextRole =
       req.body?.role !== undefined ? (req.body.role as UserRole) : target.role;
-    const nextBranchId =
-      nextRole === 'central_admin'
-        ? ''
-        : req.body?.branchId !== undefined
-          ? String(req.body.branchId).trim().slice(0, 64)
-          : target.branchId;
     const nextActive =
       typeof req.body?.active === 'boolean' ? req.body.active : target.active;
     const nextPassword =
@@ -1057,9 +1121,32 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const validLocIds = new Set(store.locations.map((l) => l.id));
+    let nextAllowedLocationIds: string[] = [];
+    if (nextRole !== 'central_admin') {
+      if (Array.isArray(req.body?.allowedLocationIds)) {
+        const seen = new Set<string>();
+        for (const rawId of req.body.allowedLocationIds as unknown[]) {
+          const clean = String(rawId ?? '').trim().slice(0, 64);
+          if (clean && validLocIds.has(clean) && !seen.has(clean)) {
+            seen.add(clean);
+            nextAllowedLocationIds.push(clean);
+          }
+        }
+      } else if (req.body?.branchId !== undefined) {
+        const clean = String(req.body.branchId ?? '').trim().slice(0, 64);
+        nextAllowedLocationIds = clean && validLocIds.has(clean) ? [clean] : [];
+      } else {
+        nextAllowedLocationIds = resolveAllowedLocationIds(target).filter((id) =>
+          validLocIds.has(id)
+        );
+      }
+    }
+
     target.displayName = nextDisplayName || target.displayName;
     target.role = nextRole;
-    target.branchId = nextBranchId;
+    target.allowedLocationIds = nextAllowedLocationIds;
+    target.branchId = nextAllowedLocationIds[0] || '';
     target.active = nextActive;
     if (nextPassword) {
       const { salt, hash } = hashPassword(nextPassword);
@@ -1146,6 +1233,7 @@ async function startServer(): Promise<void> {
     const name = String(req.body?.name ?? '').trim().slice(0, 100);
     const city = String(req.body?.city ?? '').trim().slice(0, 80);
     const address = String(req.body?.address ?? '').trim().slice(0, 250);
+    const sections = sanitizeLocationSections(req.body?.sections);
 
     if (code.length < 2) {
       res.status(400).json({ error: 'Kode lokasi minimal 2 karakter.' });
@@ -1167,6 +1255,7 @@ async function startServer(): Promise<void> {
       name,
       city,
       address,
+      sections,
       active: true,
       createdBy: req.user!.id,
       createdAt: now,
@@ -1189,9 +1278,12 @@ async function startServer(): Promise<void> {
     }
     if (typeof req.body?.city === 'string') loc.city = req.body.city.trim().slice(0, 80);
     if (typeof req.body?.address === 'string') loc.address = req.body.address.trim().slice(0, 250);
+    if (req.body?.sections !== undefined) {
+      loc.sections = sanitizeLocationSections(req.body.sections);
+    }
     loc.updatedAt = new Date().toISOString();
     saveStoreAndBroadcast();
-    res.json({ location: loc });
+    res.json({ location: { ...loc, sections: Array.isArray(loc.sections) ? loc.sections : [] } });
   });
 
   app.post('/api/locations/:id/delete', requireAuth, requireCentralAdmin, (req, res) => {
@@ -1207,16 +1299,20 @@ async function startServer(): Promise<void> {
     }
 
     const remainingLocations = store.locations.filter((l) => l.id !== locId);
-    const fallbackLoc = remainingLocations.find((l) => l.active) || remainingLocations[0];
     const now = new Date().toISOString();
 
-    // Reassign any branch users assigned to the deleted location so no account breaks
-    let reassignedUsersCount = 0;
+    // Remove the deleted location from non-admin users' allowedLocationIds without granting unintended locations
+    let affectedUsersCount = 0;
     for (const u of store.users) {
-      if (u.role !== 'central_admin' && u.branchId === locId && fallbackLoc) {
-        u.branchId = fallbackLoc.id;
-        u.updatedAt = now;
-        reassignedUsersCount++;
+      if (u.role !== 'central_admin') {
+        const currentAllowed = resolveAllowedLocationIds(u);
+        if (currentAllowed.includes(locId)) {
+          const nextAllowed = currentAllowed.filter((id) => id !== locId);
+          u.allowedLocationIds = nextAllowed;
+          u.branchId = nextAllowed[0] || '';
+          u.updatedAt = now;
+          affectedUsersCount++;
+        }
       }
     }
 
@@ -1232,8 +1328,8 @@ async function startServer(): Promise<void> {
       deletedLocationId: locId,
       deletedLocationName: target.name,
       deletedStockCount,
-      reassignedUsersCount,
-      fallbackLocationName: fallbackLoc?.name || '',
+      reassignedUsersCount: affectedUsersCount,
+      fallbackLocationName: '',
     });
   });
 
@@ -1249,7 +1345,7 @@ async function startServer(): Promise<void> {
     const description = String(req.body?.description ?? '').trim().slice(0, 400);
     const photoUrl = sanitizePhotoUrl(req.body?.photoUrl);
     const initialStocks = Array.isArray(req.body?.initialStocks)
-      ? (req.body.initialStocks as { locationId?: string; qty?: number }[])
+      ? (req.body.initialStocks as { locationId?: string; qty?: number; section?: string }[])
       : [];
 
     if (kodeStok.length < 2) {
@@ -1275,7 +1371,7 @@ async function startServer(): Promise<void> {
     }
 
     // Deduplicate and strictly validate initialStocks per locationId
-    const initialByLoc = new Map<string, number>();
+    const initialByLoc = new Map<string, { qty: number; section: string }>();
     for (const entry of initialStocks) {
       const locId = String(entry.locationId ?? '').trim();
       if (!locId) continue;
@@ -1289,7 +1385,8 @@ async function startServer(): Promise<void> {
         return;
       }
       if (parsedQty > 0 && !initialByLoc.has(locId)) {
-        initialByLoc.set(locId, parsedQty);
+        const section = String(entry.section ?? '').trim().slice(0, 60);
+        initialByLoc.set(locId, { qty: parsedQty, section });
       }
     }
 
@@ -1310,7 +1407,7 @@ async function startServer(): Promise<void> {
     };
     store.items.push(item);
 
-    for (const [locId, qty] of initialByLoc.entries()) {
+    for (const [locId, { qty, section }] of initialByLoc.entries()) {
       if (!store.locations.some((l) => l.id === locId)) continue;
       if (!canManageLocation(req.user!, locId)) continue;
 
@@ -1331,7 +1428,9 @@ async function startServer(): Promise<void> {
         qtyAfter: qty,
         referenceCode: `INIT-${kodeStok}`,
         transferId: '',
-        notes: 'Stok awal saat input barang baru',
+        notes: section
+          ? `[Bagian: ${section}] Stok awal saat input barang baru`
+          : 'Stok awal saat input barang baru',
         actorId: req.user!.id,
         actorName: req.user!.displayName,
         createdAt: now,

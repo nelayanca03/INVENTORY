@@ -12,6 +12,7 @@ import {
   CloudOff,
   Filter,
   History,
+  Layers,
   LayoutGrid,
   Lock,
   MapPin,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import {
   SCHEMA_LIMITS,
+  canUserAccessLocation,
   formatSyncDelay,
   type InventoryItem,
   type LocationDoc,
@@ -184,11 +186,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   const activeLocations = useMemo(() => locations.filter((l) => l.active), [locations]);
 
   const allowedLocations = useMemo(
-    () =>
-      activeLocations.filter(
-        (loc) => profile.role === 'central_admin' || loc.id === profile.branchId
-      ),
-    [activeLocations, profile.role, profile.branchId]
+    () => activeLocations.filter((loc) => canUserAccessLocation(profile, loc.id)),
+    [activeLocations, profile]
   );
 
   // Admin can toggle between Opname Workspace and Admin Opname Log
@@ -229,6 +228,11 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   const selectedLocation = useMemo(
     () => allowedLocations.find((l) => l.id === effectiveLocationId) || null,
     [allowedLocations, effectiveLocationId]
+  );
+
+  const locationSections = useMemo(
+    () => selectedLocation?.sections || [],
+    [selectedLocation]
   );
 
   const locationSessionDates = useMemo(
@@ -280,10 +284,14 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
 
-  // Per-card custom input & optional spot note state
+  // Per-card custom input & bagian/spot note state
+  const [activeSection, setActiveSection] = useState<string>('');
   const [cardQtyInput, setCardQtyInput] = useState<Record<string, string>>({});
   const [cardSpotInput, setCardSpotInput] = useState<Record<string, string>>({});
   const [expandedSpotCard, setExpandedSpotCard] = useState<string | null>(null);
+
+  const effectiveActiveSection =
+    activeSection && locationSections.includes(activeSection) ? activeSection : '';
 
   // Per-item staged edit lock: user must Save current item before editing another item
   // and only ONE summary audit log is sent when clicking Save (avoiding log spam)
@@ -468,17 +476,23 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   };
 
   // Stage + or - adjustment on an item (locked to this item until saved)
-  const applyStep = (kodeStok: string, mode: 'add' | 'subtract', amount: number) => {
+  const applyStep = (kodeStok: string, mode: 'add' | 'subtract', amount: number): boolean => {
     if (!effectiveLocationId) {
       setError('Pilih lokasi pengecekan terlebih dahulu sebelum mengubah stok.');
-      return;
+      return false;
     }
-    if (!guardActiveEdit(kodeStok)) return;
+    if (!guardActiveEdit(kodeStok)) return false;
 
     const cleanAmount = Math.round(amount);
-    if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) return;
+    if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) return false;
 
-    const spot = (cardSpotInput[kodeStok] || '').trim().slice(0, 60);
+    const rawSpot = cardSpotInput[kodeStok] ?? effectiveActiveSection;
+    const spot = (rawSpot || '').trim().slice(0, 60);
+    if (locationSections.length > 0 && !spot) {
+      setError('Pilih bagian yang mau diinput terlebih dahulu pada kartu barang ini.');
+      return false;
+    }
+
     const awal = getFisikAwal(kodeStok);
     const existing = tallies[kodeStok];
     const currentTotal = existing ? sumSteps(existing.steps) : null;
@@ -498,7 +512,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     if (mode === 'add') {
       const before = currentTotal ?? 0;
       const clampedAdd = Math.min(SCHEMA_LIMITS.maxQty - before, cleanAmount);
-      if (clampedAdd <= 0) return;
+      if (clampedAdd <= 0) return false;
 
       ensureEditStarted(before);
       setTallies((prev) => {
@@ -517,14 +531,14 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
       setLastActionBanner(null);
       setError(null);
-      return;
+      return true;
     }
 
     // Subtract mode (-)
     if (existing && currentTotal !== null) {
       if (currentTotal <= 0) {
         setError(`Total hitungan ${kodeStok} sudah 0, tidak dapat dikurangi lagi.`);
-        return;
+        return false;
       }
       const effectiveSub = Math.min(currentTotal, cleanAmount);
 
@@ -546,11 +560,12 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
       setLastActionBanner(null);
       setError(null);
+      return true;
     } else {
       // First action is subtract: start from Fisik Awal so user can deduct directly
       if (awal <= 0) {
         setError(`Stok awal ${kodeStok} adalah 0, tidak dapat dikurangi lagi.`);
-        return;
+        return false;
       }
       const effectiveSub = Math.min(awal, cleanAmount);
 
@@ -568,6 +583,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
       setLastActionBanner(null);
       setError(null);
+      return true;
     }
   };
 
@@ -579,8 +595,10 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       setError('Masukkan jumlah bilangan bulat minimal 1 terlebih dahulu.');
       return;
     }
-    applyStep(kodeStok, mode, parsed);
-    setCardQtyInput((prev) => ({ ...prev, [kodeStok]: '' }));
+    const applied = applyStep(kodeStok, mode, parsed);
+    if (applied) {
+      setCardQtyInput((prev) => ({ ...prev, [kodeStok]: '' }));
+    }
   };
 
   const handleSaveActiveItem = async () => {
@@ -596,7 +614,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       [...(current?.steps || [])]
         .reverse()
         .find((s) => s.spot && s.spot !== 'Fisik awal' && s.spot !== 'Tersimpan')?.spot ||
-      (cardSpotInput[kodeStok] || '').trim().slice(0, 60);
+      ((cardSpotInput[kodeStok] ?? effectiveActiveSection) || '').trim().slice(0, 60);
 
     const notes = current ? formatBreakdownNotes(current.steps) : 'Reset hitungan barang';
 
@@ -917,6 +935,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   const handleSelectLocation = (locId: string) => {
     if (effectiveLocationId && locId !== effectiveLocationId && !guardActiveEdit()) return;
     setSelectedLocationId(locId);
+    setActiveSection('');
+    setCardSpotInput({});
     setCompletedSummary(null);
     setSearchQuery('');
     setScopeFilter('location');
@@ -1385,63 +1405,97 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {allowedLocations.map((loc) => {
-              const meta = locationCardMeta.get(loc.id);
-              return (
-                <button
-                  key={loc.id}
-                  type="button"
-                  onClick={() => handleSelectLocation(loc.id)}
-                  className="group text-left bg-white border border-slate-200 hover:border-blue-500 rounded-xl p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-                >
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-xs font-semibold text-blue-700">
-                        {loc.code}
-                      </span>
-                      <Building2 className="w-4 h-4 text-slate-400 group-hover:text-blue-600 transition-colors" />
-                    </div>
-                    <h3 className="text-base font-semibold text-slate-900 leading-snug">
-                      {loc.name}
-                    </h3>
-                    {(loc.city || loc.address) && (
-                      <p className="text-xs text-slate-500 line-clamp-2">
-                        {[loc.address, loc.city].filter(Boolean).join(' · ')}
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-3 text-xs">
-                    <div className="text-slate-600">
-                      <span className="font-mono tabular-nums font-semibold text-slate-900">
-                        {meta?.itemCount ?? 0}
-                      </span>{' '}
-                      barang
-                      {meta && meta.draftCount > 0 && (
-                        <>
-                          <span className="mx-1.5 text-slate-300">·</span>
-                          <span className="font-medium text-amber-700">
-                            Draf {meta.draftCount} item
+          {allowedLocations.length === 0 ? (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-6 text-center space-y-1.5">
+              <p className="text-sm font-semibold text-amber-900">
+                Belum Ada Lokasi yang Dapat Diakses (0 Lokasi)
+              </p>
+              <p className="text-xs text-amber-800 max-w-md mx-auto">
+                Akun Anda saat ini belum ditetapkan ke lokasi cabang mana pun. Hubungi Admin Pusat
+                pada menu Lokasi &amp; Akses untuk menambahkan akses lokasi.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {allowedLocations.map((loc) => {
+                const meta = locationCardMeta.get(loc.id);
+                const locSections = loc.sections || [];
+                return (
+                  <button
+                    key={loc.id}
+                    type="button"
+                    onClick={() => handleSelectLocation(loc.id)}
+                    className="group text-left bg-white border border-slate-200 hover:border-blue-500 rounded-xl p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-xs font-semibold text-blue-700">
+                          {loc.code}
+                        </span>
+                        <Building2 className="w-4 h-4 text-slate-400 group-hover:text-blue-600 transition-colors" />
+                      </div>
+                      <h3 className="text-base font-semibold text-slate-900 leading-snug">
+                        {loc.name}
+                      </h3>
+                      {(loc.city || loc.address) && (
+                        <p className="text-xs text-slate-500 line-clamp-2">
+                          {[loc.address, loc.city].filter(Boolean).join(' · ')}
+                        </p>
+                      )}
+                      {locSections.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1 pt-1">
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 mr-0.5">
+                            <Layers className="w-3 h-3 text-slate-400" />
+                            Bagian:
                           </span>
-                        </>
-                      )}
-                      {meta && meta.draftCount === 0 && meta.hasSavedToday && (
-                        <>
-                          <span className="mx-1.5 text-slate-300">·</span>
-                          <span className="font-medium text-emerald-700">Sudah opname</span>
-                        </>
+                          {locSections.slice(0, 4).map((sec) => (
+                            <span
+                              key={sec}
+                              className="px-1.5 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-700 rounded"
+                            >
+                              {sec}
+                            </span>
+                          ))}
+                          {locSections.length > 4 && (
+                            <span className="text-[11px] text-slate-500">
+                              +{locSections.length - 4}
+                            </span>
+                          )}
+                        </div>
                       )}
                     </div>
-                    <span className="inline-flex items-center gap-1 font-semibold text-blue-700 group-hover:translate-x-0.5 transition-transform whitespace-nowrap shrink-0">
-                      Pilih Lokasi
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </span>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+
+                    <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-3 text-xs">
+                      <div className="text-slate-600">
+                        <span className="font-mono tabular-nums font-semibold text-slate-900">
+                          {meta?.itemCount ?? 0}
+                        </span>{' '}
+                        barang
+                        {meta && meta.draftCount > 0 && (
+                          <>
+                            <span className="mx-1.5 text-slate-300">·</span>
+                            <span className="font-medium text-amber-700">
+                              Draf {meta.draftCount} item
+                            </span>
+                          </>
+                        )}
+                        {meta && meta.draftCount === 0 && meta.hasSavedToday && (
+                          <>
+                            <span className="mx-1.5 text-slate-300">·</span>
+                            <span className="font-medium text-emerald-700">Sudah opname</span>
+                          </>
+                        )}
+                      </div>
+                      <span className="inline-flex items-center gap-1 font-semibold text-blue-700 group-hover:translate-x-0.5 transition-transform whitespace-nowrap shrink-0">
+                        Pilih Lokasi
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       ) : completedSummary ? (
         /* =================================================================== */
@@ -1617,6 +1671,48 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                 </div>
               </div>
             </div>
+
+            {locationSections.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 mr-1">
+                  <Layers className="w-3.5 h-3.5 text-blue-600" />
+                  Bagian Lokasi ({locationSections.length}):
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveSection('')}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                    !effectiveActiveSection
+                      ? 'bg-slate-900 border-slate-900 text-white'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  Pilih per Barang
+                </button>
+                {locationSections.map((sec) => {
+                  const isDefault = effectiveActiveSection === sec;
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => setActiveSection(isDefault ? '' : sec)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                        isDefault
+                          ? 'bg-blue-600 border-blue-600 text-white'
+                          : 'bg-white border-slate-200 text-slate-700 hover:border-blue-400 hover:text-blue-700'
+                      }`}
+                    >
+                      {sec}
+                    </button>
+                  );
+                })}
+                <span className="text-[11px] text-slate-500 ml-auto">
+                  {effectiveActiveSection
+                    ? `Bagian default aktif: ${effectiveActiveSection} (tetap bisa diganti di tiap barang)`
+                    : 'Pilih bagian langsung pada kartu barang yang akan diinput'}
+                </span>
+              </div>
+            )}
 
             {searchQuery.trim() && (
               <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 text-xs text-slate-600">
@@ -2100,6 +2196,73 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                         </div>
                       </div>
 
+                      {/* Bagian Picker (shown on every item card when location has configured sections) */}
+                      {locationSections.length > 0 && (() => {
+                        const selectedSection =
+                          cardSpotInput[item.kodeStok] !== undefined
+                            ? cardSpotInput[item.kodeStok]
+                            : effectiveActiveSection;
+                        return (
+                          <div className={`space-y-1.5 ${isLockedByOther ? 'opacity-50' : ''}`}>
+                            <div className="flex items-center justify-between gap-1 text-[11px]">
+                              <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
+                                <Layers className="w-3 h-3 text-blue-600" />
+                                Bagian yang diinput
+                              </span>
+                              <span
+                                className={`font-medium truncate ${
+                                  selectedSection ? 'text-blue-700' : 'text-amber-700'
+                                }`}
+                              >
+                                {selectedSection || 'Pilih bagian'}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {locationSections.map((sec) => {
+                                const isSelected = selectedSection === sec;
+                                const sectionQty = tally
+                                  ? tally.steps
+                                      .filter((s) => s.spot === sec)
+                                      .reduce((acc, s) => acc + s.delta, 0)
+                                  : 0;
+                                return (
+                                  <button
+                                    key={sec}
+                                    type="button"
+                                    onClick={() => {
+                                      if (!guardActiveEdit(item.kodeStok)) return;
+                                      setCardSpotInput((prev) => ({
+                                        ...prev,
+                                        [item.kodeStok]: sec,
+                                      }));
+                                      setError(null);
+                                    }}
+                                    className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+                                      isSelected
+                                        ? 'bg-blue-600 border-blue-600 text-white'
+                                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-blue-400 hover:bg-blue-50/60'
+                                    } ${isLockedByOther ? 'cursor-not-allowed' : 'cursor-pointer'}`}
+                                  >
+                                    <span>{sec}</span>
+                                    {sectionQty !== 0 && (
+                                      <span
+                                        className={`font-mono text-[10px] px-1 rounded ${
+                                          isSelected
+                                            ? 'bg-blue-500 text-white'
+                                            : 'bg-white border border-slate-200 text-slate-700'
+                                        }`}
+                                      >
+                                        {sectionQty}
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })()}
+
                       {/* Custom Add / Subtract Input Row */}
                       <div className={`flex items-center gap-1.5 ${isLockedByOther ? 'opacity-50' : ''}`}>
                         <input
@@ -2188,37 +2351,41 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                         </div>
                       )}
 
-                      {/* Optional Spot Note Toggle */}
-                      <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-100">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedSpotCard(isSpotExpanded ? null : item.kodeStok)
-                          }
-                          className="text-slate-500 hover:text-blue-700 font-medium cursor-pointer"
-                        >
-                          {isSpotExpanded
-                            ? 'Tutup catatan titik'
-                            : spotVal
-                              ? `Titik: ${spotVal}`
-                              : '+ Catatan titik/rak'}
-                        </button>
-                      </div>
+                      {/* Optional Spot Note Toggle (only shown when location has no predefined Bagian) */}
+                      {locationSections.length === 0 && (
+                        <>
+                          <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-100">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedSpotCard(isSpotExpanded ? null : item.kodeStok)
+                              }
+                              className="text-slate-500 hover:text-blue-700 font-medium cursor-pointer"
+                            >
+                              {isSpotExpanded
+                                ? 'Tutup catatan titik'
+                                : spotVal
+                                  ? `Titik: ${spotVal}`
+                                  : '+ Catatan titik/rak'}
+                            </button>
+                          </div>
 
-                      {isSpotExpanded && (
-                        <input
-                          type="text"
-                          maxLength={60}
-                          value={spotVal}
-                          onChange={(e) =>
-                            setCardSpotInput((prev) => ({
-                              ...prev,
-                              [item.kodeStok]: e.target.value,
-                            }))
-                          }
-                          placeholder="Titik rak/area (mis. Rak A, Bar Depan)..."
-                          className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-blue-600"
-                        />
+                          {isSpotExpanded && (
+                            <input
+                              type="text"
+                              maxLength={60}
+                              value={spotVal}
+                              onChange={(e) =>
+                                setCardSpotInput((prev) => ({
+                                  ...prev,
+                                  [item.kodeStok]: e.target.value,
+                                }))
+                              }
+                              placeholder="Titik rak/area (mis. Rak A, Bar Depan)..."
+                              className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-blue-600"
+                            />
+                          )}
+                        </>
                       )}
 
                       {/* Compact Breakdown Trail (click X to undo wrong input step) */}
@@ -2465,6 +2632,13 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                               <div className="text-slate-800 truncate max-w-[260px]">
                                 {it?.name || code}
                               </div>
+                              {t.steps.some(
+                                (s) => s.spot && s.spot !== 'Tersimpan' && s.spot !== 'Fisik awal'
+                              ) && (
+                                <div className="text-[11px] text-slate-500 truncate max-w-[260px] mt-0.5">
+                                  {formatBreakdownNotes(t.steps)}
+                                </div>
+                              )}
                             </td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-600">
                               {t.fisikAwal.toLocaleString('id-ID')}

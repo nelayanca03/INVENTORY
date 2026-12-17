@@ -2,8 +2,11 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
+  Check,
   KeyRound,
+  Layers,
   Lock,
+  MapPin,
   Plus,
   ShieldCheck,
   Trash2,
@@ -14,6 +17,8 @@ import {
   ROLE_LABELS,
   SCHEMA_LIMITS,
   computeSaldoAkhir,
+  getUserAllowedLocationIds,
+  sanitizeLocationSections,
   type LocationDoc,
   type StockLedger,
   type UserProfile,
@@ -67,18 +72,29 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
   const [locName, setLocName] = useState('');
   const [locCity, setLocCity] = useState('');
   const [locAddress, setLocAddress] = useState('');
+  const [locSections, setLocSections] = useState<string[]>([]);
+  const [locSectionDraft, setLocSectionDraft] = useState('');
   const [savingLoc, setSavingLoc] = useState(false);
   const [locError, setLocError] = useState<string | null>(null);
 
-  // Add User Account form (Central Admin only)
+  // Edit Sections (Bagian) inline panel on existing locations
+  const [editingLocSectionsId, setEditingLocSectionsId] = useState<string | null>(null);
+  const [editSectionsList, setEditSectionsList] = useState<string[]>([]);
+  const [editSectionDraft, setEditSectionDraft] = useState('');
+  const [savingLocSections, setSavingLocSections] = useState(false);
+
+  // Add User Account form (Central Admin only — no location selection at creation)
   const [showAddUser, setShowAddUser] = useState(false);
   const [newUserId, setNewUserId] = useState('');
   const [newDisplayName, setNewDisplayName] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('branch_staff');
-  const [newBranchId, setNewBranchId] = useState(locations[0]?.id || '');
   const [savingUser, setSavingUser] = useState(false);
   const [userError, setUserError] = useState<string | null>(null);
+
+  // Multi-location access editor per user (0, 1, or more locations)
+  const [editingAccessUserId, setEditingAccessUserId] = useState<string | null>(null);
+  const [accessDraftLocIds, setAccessDraftLocIds] = useState<string[]>([]);
 
   // Reset password inline modal state
   const [resetUserId, setResetUserId] = useState<string | null>(null);
@@ -183,11 +199,32 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
     }
   };
 
+  const appendSectionDraft = (
+    rawInput: string,
+    currentList: string[],
+    setList: React.Dispatch<React.SetStateAction<string[]>>,
+    setDraft: React.Dispatch<React.SetStateAction<string>>
+  ) => {
+    const pieces = rawInput
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (pieces.length === 0) return;
+    setList(sanitizeLocationSections([...currentList, ...pieces]));
+    setDraft('');
+  };
+
   const handleCreateLocation = async (e: React.FormEvent) => {
     e.preventDefault();
     setLocError(null);
     setSavingLoc(true);
     try {
+      const pendingParts = locSectionDraft
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const finalSections = sanitizeLocationSections([...locSections, ...pendingParts]);
+
       const res = await mutateOrQueue({
         method: 'POST',
         endpoint: '/api/locations',
@@ -196,6 +233,7 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
           name: locName.trim(),
           city: locCity.trim(),
           address: locAddress.trim(),
+          sections: finalSections,
         },
         label: `Tambah lokasi ${locCode}`,
       });
@@ -203,16 +241,48 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
       setLocName('');
       setLocCity('');
       setLocAddress('');
+      setLocSections([]);
+      setLocSectionDraft('');
       setShowAddLoc(false);
       onNotify(
         res.queuedOffline
           ? `Lokasi baru "${locName}" disimpan ke antrean offline.`
-          : `Lokasi baru "${locName}" berhasil ditambahkan.`
+          : `Lokasi baru "${locName}" berhasil ditambahkan${
+              finalSections.length > 0 ? ` (${finalSections.length} bagian)` : ''
+            }.`
       );
     } catch (err) {
       setLocError(err instanceof Error ? err.message : 'Gagal menambahkan lokasi.');
     } finally {
       setSavingLoc(false);
+    }
+  };
+
+  const handleSaveLocationSections = async (loc: LocationDoc) => {
+    setSavingLocSections(true);
+    setLocError(null);
+    try {
+      const pendingParts = editSectionDraft
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const finalSections = sanitizeLocationSections([...editSectionsList, ...pendingParts]);
+      await mutateOrQueue({
+        method: 'PATCH',
+        endpoint: `/api/locations/${encodeURIComponent(loc.id)}`,
+        body: { sections: finalSections },
+        label: `Perbarui bagian lokasi ${loc.code}`,
+      });
+      setEditingLocSectionsId(null);
+      setEditSectionsList([]);
+      setEditSectionDraft('');
+      onNotify(
+        `Daftar bagian untuk ${loc.name} berhasil disimpan (${finalSections.length} bagian).`
+      );
+    } catch (err) {
+      setLocError(err instanceof Error ? err.message : 'Gagal menyimpan bagian lokasi.');
+    } finally {
+      setSavingLocSections(false);
     }
   };
 
@@ -238,7 +308,6 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
       const res = await mutateOrQueue<{
         deletedLocationName?: string;
         reassignedUsersCount?: number;
-        fallbackLocationName?: string;
       }>({
         method: 'POST',
         endpoint: `/api/locations/${encodeURIComponent(deleteTargetLoc.id)}/delete`,
@@ -250,11 +319,9 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
       if (res.queuedOffline) {
         onNotify(`Penghapusan lokasi "${targetName}" masuk antrean offline.`);
       } else {
-        const reassigned = res.data?.reassignedUsersCount ?? 0;
+        const affected = res.data?.reassignedUsersCount ?? 0;
         const extra =
-          reassigned > 0 && res.data?.fallbackLocationName
-            ? ` ${reassigned} akun cabang dipindahkan ke ${res.data.fallbackLocationName}.`
-            : '';
+          affected > 0 ? ` Akses lokasi ini dicabut dari ${affected} akun.` : '';
         onNotify(`Lokasi "${targetName}" berhasil dihapus.${extra}`);
       }
     } catch (err) {
@@ -277,11 +344,15 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
           displayName: newDisplayName.trim(),
           password: newPassword,
           role: newRole,
-          branchId: newRole === 'central_admin' ? '' : newBranchId || locations[0]?.id || '',
         },
         label: `Buat akun ${newUserId}`,
       });
-      onNotify(`Akun "${newUserId.trim().toLowerCase()}" berhasil dibuat.`);
+      const createdId = newUserId.trim().toLowerCase();
+      onNotify(
+        newRole === 'central_admin'
+          ? `Akun Admin Pusat "${createdId}" berhasil dibuat.`
+          : `Akun "${createdId}" berhasil dibuat (0 lokasi). Atur akses lokasi pada tabel akun di bawah.`
+      );
       setNewUserId('');
       setNewDisplayName('');
       setNewPassword('');
@@ -296,7 +367,12 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
 
   const handleUpdateUser = async (
     targetId: string,
-    patch: { role?: UserRole; branchId?: string; active?: boolean; password?: string }
+    patch: {
+      role?: UserRole;
+      allowedLocationIds?: string[];
+      active?: boolean;
+      password?: string;
+    }
   ) => {
     setBusyUserId(targetId);
     setUserError(null);
@@ -311,6 +387,10 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
       if (patch.password) {
         setResetUserId(null);
         setResetPassword('');
+      }
+      if (patch.allowedLocationIds !== undefined) {
+        setEditingAccessUserId(null);
+        setAccessDraftLocIds([]);
       }
     } catch (err) {
       setUserError(err instanceof Error ? err.message : 'Gagal memperbarui akun.');
@@ -608,8 +688,8 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                 />
               </div>
             </div>
-            <div className="flex flex-col sm:flex-row gap-3 items-end">
-              <div className="flex-1 w-full">
+            <div className="space-y-3">
+              <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Alamat</label>
                 <input
                   type="text"
@@ -620,18 +700,88 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
                 />
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+
+              {/* Bagian / Area within this Location */}
+              <div className="rounded-lg border border-slate-200 bg-white p-3.5 space-y-2.5">
+                <div>
+                  <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                    <Layers className="w-3.5 h-3.5 text-blue-600" />
+                    Bagian di Lokasi Ini (Opsional)
+                  </label>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Tambahkan bagian/area penyimpanan (mis. Dapur, Bar, Gudang, Lantai 1). Bagian
+                    akan muncul sebagai pilihan saat penginputan stok / opname di lokasi ini.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={locSectionDraft}
+                    onChange={(e) => setLocSectionDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        appendSectionDraft(locSectionDraft, locSections, setLocSections, setLocSectionDraft);
+                      }
+                    }}
+                    maxLength={120}
+                    placeholder="Ketik nama bagian (mis. Dapur, Bar, Gudang) lalu klik Tambah..."
+                    className="flex-1 px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:outline-none focus:border-blue-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      appendSectionDraft(locSectionDraft, locSections, setLocSections, setLocSectionDraft)
+                    }
+                    disabled={!locSectionDraft.trim()}
+                    className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Tambah Bagian
+                  </button>
+                </div>
+
+                {locSections.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {locSections.map((sec) => (
+                      <span
+                        key={sec}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-slate-100 text-slate-800 border border-slate-200 rounded-md"
+                      >
+                        {sec}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setLocSections((prev) => prev.filter((item) => item !== sec))
+                          }
+                          className="text-slate-400 hover:text-red-600 cursor-pointer"
+                          aria-label={`Hapus bagian ${sec}`}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => setShowAddLoc(false)}
-                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg"
+                  onClick={() => {
+                    setShowAddLoc(false);
+                    setLocSections([]);
+                    setLocSectionDraft('');
+                  }}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg cursor-pointer"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={savingLoc}
-                  className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg disabled:opacity-50"
+                  className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg disabled:opacity-50 cursor-pointer"
                 >
                   {savingLoc ? 'Menyimpan...' : 'Simpan Lokasi'}
                 </button>
@@ -641,76 +791,212 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
         )}
 
         <div className="divide-y divide-slate-100">
-          {locations.map((loc) => (
-            <div
-              key={loc.id}
-              className="px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/70"
-            >
-              <div className="flex items-start gap-3.5 min-w-0">
-                <div className="w-9 h-9 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0 mt-0.5">
-                  <Building2 className="w-4 h-4 text-slate-600" />
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-xs font-semibold text-blue-700">
-                      {loc.code}
-                    </span>
-                    <span className="text-sm font-semibold text-slate-900 truncate">
-                      {loc.name}
-                    </span>
+          {locations.map((loc) => {
+            const sections = loc.sections || [];
+            const isEditingSections = editingLocSectionsId === loc.id;
+            return (
+              <div key={loc.id} className="px-6 py-4 space-y-3 hover:bg-slate-50/70">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-start gap-3.5 min-w-0">
+                    <div className="w-9 h-9 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0 mt-0.5">
+                      <Building2 className="w-4 h-4 text-slate-600" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs font-semibold text-blue-700">
+                          {loc.code}
+                        </span>
+                        <span className="text-sm font-semibold text-slate-900 truncate">
+                          {loc.name}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-500 mt-0.5">
+                        {loc.city || '—'}
+                        {loc.address ? ` · ${loc.address}` : ''}
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-medium text-slate-500">Bagian:</span>
+                        {sections.length === 0 ? (
+                          <span className="text-[11px] text-slate-400">Belum ada bagian</span>
+                        ) : (
+                          sections.map((sec) => (
+                            <span
+                              key={sec}
+                              className="px-2 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200 rounded"
+                            >
+                              {sec}
+                            </span>
+                          ))
+                        )}
+                      </div>
+                    </div>
                   </div>
-                  <div className="text-xs text-slate-500 mt-0.5">
-                    {loc.city || '—'}
-                    {loc.address ? ` · ${loc.address}` : ''}
-                  </div>
-                </div>
-              </div>
 
-              <div className="flex items-center gap-5 shrink-0">
-                <div className="text-right">
-                  <div className="font-mono tabular-nums text-sm font-semibold text-slate-900">
-                    {(unitTotalsByLocation.get(loc.id) ?? 0).toLocaleString('id-ID')}
+                  <div className="flex flex-wrap items-center gap-4 shrink-0">
+                    <div className="text-right">
+                      <div className="font-mono tabular-nums text-sm font-semibold text-slate-900">
+                        {(unitTotalsByLocation.get(loc.id) ?? 0).toLocaleString('id-ID')}
+                      </div>
+                      <div className="text-[11px] text-slate-500">Total Saldo</div>
+                    </div>
+                    <span
+                      className={`text-xs font-medium ${
+                        loc.active ? 'text-emerald-700' : 'text-slate-400'
+                      }`}
+                    >
+                      {loc.active ? 'Aktif' : 'Nonaktif'}
+                    </span>
+                    {isCentral && (
+                      <div className="inline-flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isEditingSections) {
+                              setEditingLocSectionsId(null);
+                              setEditSectionsList([]);
+                              setEditSectionDraft('');
+                            } else {
+                              setEditingLocSectionsId(loc.id);
+                              setEditSectionsList([...sections]);
+                              setEditSectionDraft('');
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border rounded-md cursor-pointer ${
+                            isEditingSections
+                              ? 'bg-blue-50 border-blue-300 text-blue-800'
+                              : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          <Layers className="w-3 h-3" />
+                          Kelola Bagian
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleLocation(loc)}
+                          className="px-2.5 py-1 text-xs font-medium text-slate-600 border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
+                        >
+                          {loc.active ? 'Nonaktifkan' : 'Aktifkan'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={locations.length <= 1}
+                          onClick={() => {
+                            setDeleteLocError(null);
+                            setDeleteTargetLoc(loc);
+                          }}
+                          title={
+                            locations.length <= 1
+                              ? 'Minimal harus ada 1 lokasi tersisa'
+                              : `Hapus lokasi ${loc.name}`
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-md hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Hapus
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  <div className="text-[11px] text-slate-500">Total Saldo</div>
                 </div>
-                <span
-                  className={`text-xs font-medium ${
-                    loc.active ? 'text-emerald-700' : 'text-slate-400'
-                  }`}
-                >
-                  {loc.active ? 'Aktif' : 'Nonaktif'}
-                </span>
-                {isCentral && (
-                  <div className="inline-flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleLocation(loc)}
-                      className="px-2.5 py-1 text-xs font-medium text-slate-600 border border-slate-200 rounded-md hover:bg-slate-100"
-                    >
-                      {loc.active ? 'Nonaktifkan' : 'Aktifkan'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={locations.length <= 1}
-                      onClick={() => {
-                        setDeleteLocError(null);
-                        setDeleteTargetLoc(loc);
-                      }}
-                      title={
-                        locations.length <= 1
-                          ? 'Minimal harus ada 1 lokasi tersisa'
-                          : `Hapus lokasi ${loc.name}`
-                      }
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-md hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      Hapus
-                    </button>
+
+                {/* Inline Manage Sections Editor */}
+                {isCentral && isEditingSections && (
+                  <div className="ml-0 sm:ml-12 rounded-lg border border-blue-200 bg-blue-50/40 p-3.5 space-y-2.5">
+                    <div className="text-xs font-semibold text-slate-800">
+                      Atur Bagian untuk {loc.code} — {loc.name}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={editSectionDraft}
+                        onChange={(e) => setEditSectionDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            appendSectionDraft(
+                              editSectionDraft,
+                              editSectionsList,
+                              setEditSectionsList,
+                              setEditSectionDraft
+                            );
+                          }
+                        }}
+                        maxLength={120}
+                        placeholder="Ketik nama bagian baru (pisahkan koma jika lebih dari satu)..."
+                        className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
+                      />
+                      <button
+                        type="button"
+                        disabled={!editSectionDraft.trim()}
+                        onClick={() =>
+                          appendSectionDraft(
+                            editSectionDraft,
+                            editSectionsList,
+                            setEditSectionsList,
+                            setEditSectionDraft
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 rounded-md disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Tambah
+                      </button>
+                    </div>
+
+                    {editSectionsList.length === 0 ? (
+                      <p className="text-[11px] text-slate-500">
+                        Belum ada bagian terdaftar. Tambahkan bagian di atas lalu klik Simpan Bagian.
+                      </p>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {editSectionsList.map((sec) => (
+                          <span
+                            key={sec}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-white text-slate-800 border border-slate-200 rounded-md"
+                          >
+                            {sec}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditSectionsList((prev) => prev.filter((item) => item !== sec))
+                              }
+                              className="text-slate-400 hover:text-red-600 cursor-pointer"
+                              aria-label={`Hapus bagian ${sec}`}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={savingLocSections}
+                        onClick={() => {
+                          setEditingLocSectionsId(null);
+                          setEditSectionsList([]);
+                          setEditSectionDraft('');
+                        }}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md cursor-pointer"
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingLocSections}
+                        onClick={() => void handleSaveLocationSections(loc)}
+                        className="px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md disabled:opacity-50 cursor-pointer"
+                      >
+                        {savingLocSections ? 'Menyimpan...' : 'Simpan Bagian'}
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </section>
 
@@ -749,7 +1035,7 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                 {userError}
               </div>
             )}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">ID Login *</label>
                 <input
@@ -800,43 +1086,29 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                   <option value="central_admin">Admin Pusat</option>
                 </select>
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Lokasi Cabang
-                </label>
-                <select
-                  value={newBranchId}
-                  disabled={newRole === 'central_admin'}
-                  onChange={(e) => setNewBranchId(e.target.value)}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg disabled:bg-slate-100"
-                >
-                  {newRole === 'central_admin' ? (
-                    <option value="">Semua Cabang</option>
-                  ) : (
-                    locations.map((loc) => (
-                      <option key={loc.id} value={loc.id}>
-                        {loc.code} — {loc.name}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
             </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowAddUser(false)}
-                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg"
-              >
-                Batal
-              </button>
-              <button
-                type="submit"
-                disabled={savingUser}
-                className="px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50"
-              >
-                {savingUser ? 'Membuat Akun...' : 'Simpan Akun Baru'}
-              </button>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-[11px] text-slate-500">
+                {newRole === 'central_admin'
+                  ? 'Admin Pusat otomatis dapat mengakses seluruh lokasi.'
+                  : 'Pemilihan lokasi tidak diperlukan saat membuat akun. Setelah akun dibuat, Admin dapat mengatur akses 0, 1, atau lebih lokasi pada daftar akun di bawah.'}
+              </p>
+              <div className="flex justify-end gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowAddUser(false)}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingUser}
+                  className="px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                >
+                  {savingUser ? 'Membuat Akun...' : 'Simpan Akun Baru'}
+                </button>
+              </div>
             </div>
           </form>
         )}
@@ -848,11 +1120,21 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
               {ROLE_LABELS[profile.role]})
             </div>
             <p className="text-xs text-slate-600">
-              Cabang penugasan:{' '}
+              Akses lokasi:{' '}
               <strong>
-                {locations.find((l) => l.id === profile.branchId)?.name || profile.branchId}
+                {(() => {
+                  const ids = getUserAllowedLocationIds(profile);
+                  if (ids.length === 0) return 'Belum ada akses lokasi (0 lokasi)';
+                  return ids
+                    .map((id) => {
+                      const loc = locations.find((l) => l.id === id);
+                      return loc ? `${loc.code} — ${loc.name}` : id;
+                    })
+                    .join(', ');
+                })()}
               </strong>
-              . Penambahan akun baru atau pergantian cabang hanya dapat dilakukan oleh Admin Pusat.
+              . Penambahan akun baru atau perubahan akses lokasi hanya dapat dilakukan oleh Admin
+              Pusat.
             </p>
           </div>
         ) : (
@@ -867,7 +1149,7 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                 <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
                   <th className="py-3 px-6">ID &amp; Nama</th>
                   <th className="py-3 px-4">Level Akses</th>
-                  <th className="py-3 px-4">Cabang</th>
+                  <th className="py-3 px-4">Akses Lokasi</th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-4 text-right">Aksi</th>
                 </tr>
@@ -875,8 +1157,12 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
               <tbody className="divide-y divide-slate-100 text-sm">
                 {users.map((u) => {
                   const isSelf = u.id === profile.id;
+                  const userLocIds = getUserAllowedLocationIds(u).filter((id) =>
+                    locations.some((l) => l.id === id)
+                  );
+                  const isEditingAccess = editingAccessUserId === u.id;
                   return (
-                    <tr key={u.id} className="hover:bg-slate-50/70">
+                    <tr key={u.id} className="hover:bg-slate-50/70 align-top">
                       <td className="py-3 px-6">
                         <div className="font-medium text-slate-900">
                           {u.displayName} {isSelf ? '(Anda)' : ''}
@@ -887,15 +1173,14 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                         <select
                           value={u.role}
                           disabled={busyUserId === u.id || isSelf}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const nextRole = e.target.value as UserRole;
                             void handleUpdateUser(u.id, {
-                              role: e.target.value as UserRole,
-                              branchId:
-                                e.target.value === 'central_admin'
-                                  ? ''
-                                  : u.branchId || locations[0]?.id || '',
-                            })
-                          }
+                              role: nextRole,
+                              allowedLocationIds:
+                                nextRole === 'central_admin' ? [] : userLocIds,
+                            });
+                          }}
                           aria-label={`Level akses ${u.id}`}
                           className="px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 rounded-lg disabled:bg-slate-50"
                         >
@@ -904,25 +1189,146 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                           <option value="branch_staff">Staf Cabang</option>
                         </select>
                       </td>
-                      <td className="py-3 px-4">
+                      <td className="py-3 px-4 min-w-[240px]">
                         {u.role === 'central_admin' ? (
-                          <span className="text-xs text-slate-500">Semua Cabang</span>
+                          <span className="text-xs font-medium text-slate-600">Semua Lokasi</span>
                         ) : (
-                          <select
-                            value={u.branchId}
-                            disabled={busyUserId === u.id}
-                            onChange={(e) =>
-                              void handleUpdateUser(u.id, { branchId: e.target.value })
-                            }
-                            aria-label={`Cabang ${u.id}`}
-                            className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-                          >
-                            {locations.map((loc) => (
-                              <option key={loc.id} value={loc.id}>
-                                {loc.code} — {loc.name}
-                              </option>
-                            ))}
-                          </select>
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {userLocIds.length === 0 ? (
+                                <span className="text-xs font-medium text-amber-700">
+                                  0 Lokasi (Belum ada akses)
+                                </span>
+                              ) : (
+                                userLocIds.map((locId) => {
+                                  const loc = locations.find((l) => l.id === locId);
+                                  return (
+                                    <span
+                                      key={locId}
+                                      className="inline-flex items-center px-2 py-0.5 text-[11px] font-mono font-semibold bg-blue-50 text-blue-800 border border-blue-200 rounded"
+                                      title={loc?.name || locId}
+                                    >
+                                      {loc ? loc.code : locId}
+                                    </span>
+                                  );
+                                })
+                              )}
+                              <button
+                                type="button"
+                                disabled={busyUserId === u.id}
+                                onClick={() => {
+                                  if (isEditingAccess) {
+                                    setEditingAccessUserId(null);
+                                    setAccessDraftLocIds([]);
+                                  } else {
+                                    setEditingAccessUserId(u.id);
+                                    setAccessDraftLocIds([...userLocIds]);
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium border rounded-md transition-colors cursor-pointer ${
+                                  isEditingAccess
+                                    ? 'bg-slate-900 border-slate-900 text-white'
+                                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                                }`}
+                              >
+                                <MapPin className="w-3 h-3" />
+                                {isEditingAccess ? 'Tutup' : 'Atur Lokasi'}
+                              </button>
+                            </div>
+
+                            {isEditingAccess && (
+                              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2.5">
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="font-semibold text-slate-700">
+                                    Pilih Lokasi ({accessDraftLocIds.length} dipilih)
+                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setAccessDraftLocIds(locations.map((l) => l.id))
+                                      }
+                                      className="text-blue-700 hover:underline font-medium cursor-pointer"
+                                    >
+                                      Pilih Semua
+                                    </button>
+                                    <span className="text-slate-300">·</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setAccessDraftLocIds([])}
+                                      className="text-slate-600 hover:text-red-700 hover:underline font-medium cursor-pointer"
+                                    >
+                                      Kosongkan (0)
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="space-y-1 max-h-44 overflow-y-auto pr-1">
+                                  {locations.map((loc) => {
+                                    const checked = accessDraftLocIds.includes(loc.id);
+                                    return (
+                                      <label
+                                        key={loc.id}
+                                        className={`flex items-center gap-2 px-2 py-1.5 rounded-md border text-xs cursor-pointer transition-colors ${
+                                          checked
+                                            ? 'bg-blue-50/70 border-blue-200 text-slate-900'
+                                            : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                                        }`}
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          onChange={() => {
+                                            setAccessDraftLocIds((prev) =>
+                                              prev.includes(loc.id)
+                                                ? prev.filter((id) => id !== loc.id)
+                                                : [...prev, loc.id]
+                                            );
+                                          }}
+                                          className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                                        />
+                                        <span className="font-mono font-semibold text-blue-700 shrink-0">
+                                          {loc.code}
+                                        </span>
+                                        <span className="truncate">{loc.name}</span>
+                                        {!loc.active && (
+                                          <span className="text-[10px] text-slate-400 shrink-0">
+                                            (Nonaktif)
+                                          </span>
+                                        )}
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+
+                                <div className="flex items-center justify-end gap-1.5 pt-1 border-t border-slate-200">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingAccessUserId(null);
+                                      setAccessDraftLocIds([]);
+                                    }}
+                                    className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded-md cursor-pointer"
+                                  >
+                                    Batal
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busyUserId === u.id}
+                                    onClick={() =>
+                                      void handleUpdateUser(u.id, {
+                                        allowedLocationIds: accessDraftLocIds,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    Simpan Akses
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td className="py-3 px-4 text-xs font-medium">
@@ -938,7 +1344,7 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                               setResetUserId(resetUserId === u.id ? null : u.id);
                               setResetPassword('');
                             }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-200 rounded-md hover:bg-slate-100"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
                           >
                             <KeyRound className="w-3 h-3" />
                             Reset Sandi
@@ -948,7 +1354,7 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                               type="button"
                               disabled={busyUserId === u.id}
                               onClick={() => void handleUpdateUser(u.id, { active: !u.active })}
-                              className="px-2.5 py-1 text-xs font-medium text-slate-600 border border-slate-200 rounded-md hover:bg-slate-100"
+                              className="px-2.5 py-1 text-xs font-medium text-slate-600 border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
                             >
                               {u.active ? 'Nonaktifkan' : 'Aktifkan'}
                             </button>
@@ -970,7 +1376,7 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                               onClick={() =>
                                 void handleUpdateUser(u.id, { password: resetPassword })
                               }
-                              className="px-2.5 py-1 text-xs font-medium text-white bg-blue-600 rounded-md disabled:opacity-50"
+                              className="px-2.5 py-1 text-xs font-medium text-white bg-blue-600 rounded-md disabled:opacity-50 cursor-pointer"
                             >
                               Simpan
                             </button>
@@ -1028,9 +1434,11 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                 <p className="text-red-700">
                   Data Master Barang dan stok di lokasi lain tetap aman.
                   {users.filter(
-                    (u) => u.role !== 'central_admin' && u.branchId === deleteTargetLoc.id
+                    (u) =>
+                      u.role !== 'central_admin' &&
+                      getUserAllowedLocationIds(u).includes(deleteTargetLoc.id)
                   ).length > 0 &&
-                    ` Akun cabang yang terhubung akan otomatis dipindahkan ke lokasi aktif lainnya.`}
+                    ` Akses lokasi ini akan otomatis dicabut dari akun terkait.`}
                 </p>
               </div>
 

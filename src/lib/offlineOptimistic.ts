@@ -2,6 +2,7 @@ import {
   computeSaldoAkhir,
   sanitizeKodeStok,
   sanitizeLocationCode,
+  sanitizeLocationSections,
   type AppSnapshot,
   type InventoryItem,
   type LocationDoc,
@@ -14,6 +15,7 @@ import {
   type StockMutation,
   type StockTransfer,
   type UserProfile,
+  type UserRole,
 } from '../types';
 import type { OfflineQueuedOp } from './offlineStore';
 
@@ -119,11 +121,12 @@ export function applyPendingOpsToSnapshot(
       }
 
       const initialStocks = Array.isArray(body.initialStocks)
-        ? (body.initialStocks as { locationId?: string; qty?: number }[])
+        ? (body.initialStocks as { locationId?: string; qty?: number; section?: string }[])
         : [];
       for (const entry of initialStocks) {
         const locId = String(entry.locationId ?? '').trim();
         const qty = clampInt(entry.qty);
+        const section = String(entry.section ?? '').trim().slice(0, 60);
         if (!locId || qty <= 0) continue;
         const ledger = findOrCreateLedger(next.stockLevels, kodeStok, locId, actorId, ts);
         ledger.awal = qty;
@@ -142,7 +145,9 @@ export function applyPendingOpsToSnapshot(
           qtyAfter: qty,
           referenceCode: `INIT-${kodeStok}`,
           transferId: '',
-          notes: 'Stok awal saat input barang baru (menunggu sinkron online)',
+          notes: section
+            ? `[Bagian: ${section}] Stok awal saat input barang baru (menunggu sinkron online)`
+            : 'Stok awal saat input barang baru (menunggu sinkron online)',
           actorId,
           actorName,
           createdAt: ts,
@@ -504,12 +509,52 @@ export function applyPendingOpsToSnapshot(
           name,
           city: String(body.city ?? '').trim(),
           address: String(body.address ?? '').trim(),
+          sections: sanitizeLocationSections(body.sections),
           active: true,
           createdBy: actorId,
           createdAt: ts,
           updatedAt: ts,
         };
         next.locations.push(loc);
+      }
+      continue;
+    }
+
+    const locPatchMatch = /^\/api\/locations\/([^/]+)$/.exec(cleanPath);
+    if (op.method === 'PATCH' && locPatchMatch) {
+      const locId = decodeURIComponent(locPatchMatch[1]);
+      const target = next.locations.find((l) => l.id === locId);
+      if (target) {
+        if (typeof body.active === 'boolean') target.active = body.active;
+        if (typeof body.name === 'string' && body.name.trim()) target.name = body.name.trim();
+        if (typeof body.city === 'string') target.city = body.city.trim();
+        if (typeof body.address === 'string') target.address = body.address.trim();
+        if (body.sections !== undefined) {
+          target.sections = sanitizeLocationSections(body.sections);
+        }
+        target.updatedAt = ts;
+      }
+      continue;
+    }
+
+    const userPatchMatch = /^\/api\/users\/([^/]+)$/.exec(cleanPath);
+    if (op.method === 'PATCH' && userPatchMatch) {
+      const targetId = decodeURIComponent(userPatchMatch[1]);
+      const target = next.users.find((u) => u.id === targetId);
+      if (target) {
+        if (typeof body.role === 'string') target.role = body.role as UserRole;
+        if (typeof body.active === 'boolean') target.active = body.active;
+        if (target.role === 'central_admin') {
+          target.allowedLocationIds = [];
+          target.branchId = '';
+        } else if (Array.isArray(body.allowedLocationIds)) {
+          const cleanIds = (body.allowedLocationIds as unknown[])
+            .map((id) => String(id ?? '').trim())
+            .filter(Boolean);
+          target.allowedLocationIds = cleanIds;
+          target.branchId = cleanIds[0] || '';
+        }
+        target.updatedAt = ts;
       }
       continue;
     }

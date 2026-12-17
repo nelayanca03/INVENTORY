@@ -9,14 +9,15 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type {
-  InventoryItem,
-  LocationDoc,
-  ParsedImportRow,
-  StockLedger,
-  StockMutation,
-  StockTransfer,
-  UserProfile,
+import {
+  canUserAccessLocation,
+  type InventoryItem,
+  type LocationDoc,
+  type ParsedImportRow,
+  type StockLedger,
+  type StockMutation,
+  type StockTransfer,
+  type UserProfile,
 } from '../types';
 import {
   downloadImportTemplate,
@@ -57,11 +58,8 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
   const canImportMaster = profile.role !== 'branch_staff';
 
   const manageableLocations = useMemo(
-    () =>
-      locations.filter(
-        (l) => l.active && (profile.role === 'central_admin' || l.id === profile.branchId)
-      ),
-    [locations, profile.role, profile.branchId]
+    () => locations.filter((l) => l.active && canUserAccessLocation(profile, l.id)),
+    [locations, profile]
   );
 
   const [importTarget, setImportTarget] = useState<'location' | 'master'>(

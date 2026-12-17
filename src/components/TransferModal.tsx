@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ArrowRight, Search, ShieldAlert, X } from 'lucide-react';
 import {
   SCHEMA_LIMITS,
+  canUserAccessLocation,
   type InventoryItem,
   type LocationDoc,
   type StockLedger,
@@ -35,11 +36,8 @@ export const TransferModal: React.FC<TransferModalProps> = ({
 }) => {
   const activeLocations = useMemo(() => locations.filter((l) => l.active), [locations]);
   const allowedOriginLocations = useMemo(
-    () =>
-      activeLocations.filter(
-        (loc) => profile.role === 'central_admin' || loc.id === profile.branchId
-      ),
-    [activeLocations, profile.role, profile.branchId]
+    () => activeLocations.filter((loc) => canUserAccessLocation(profile, loc.id)),
+    [activeLocations, profile]
   );
 
   const [kodeStok, setKodeStok] = useState(defaultKodeStok || '');
@@ -220,6 +218,11 @@ export const TransferModal: React.FC<TransferModalProps> = ({
           {activeLocations.length < 2 ? (
             <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
               Minimal diperlukan 2 lokasi aktif untuk melakukan transfer antar lokasi.
+            </div>
+          ) : allowedOriginLocations.length === 0 ? (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+              Akun Anda belum memiliki akses lokasi asal (0 lokasi) untuk melakukan transfer.
+              Hubungi Admin Pusat untuk menambahkan akses lokasi.
             </div>
           ) : (
             <>
@@ -512,7 +515,13 @@ export const TransferModal: React.FC<TransferModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={submitting || activeLocations.length < 2 || !selectedItem || blockedByStock}
+              disabled={
+                submitting ||
+                activeLocations.length < 2 ||
+                allowedOriginLocations.length === 0 ||
+                !selectedItem ||
+                blockedByStock
+              }
               className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {submitting ? 'Mengirim...' : 'Kirim ke Lokasi Tujuan'}

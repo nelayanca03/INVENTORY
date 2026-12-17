@@ -1,7 +1,10 @@
 import {
+  canUserAccessLocation,
   computeSaldoAkhir,
+  getUserAllowedLocationIds,
   sanitizeKodeStok,
   sanitizeLocationCode,
+  sanitizeLocationSections,
   type AppSnapshot,
   type InventoryItem,
   type LocationDoc,
@@ -280,11 +283,13 @@ async function verifyPasswordWeb(
 }
 
 function toPublicUser(u: StoredLocalUser): UserProfile {
+  const allowedLocationIds = getUserAllowedLocationIds(u);
   return {
     id: u.id,
     displayName: u.displayName,
     role: u.role,
-    branchId: u.branchId,
+    branchId: allowedLocationIds[0] || '',
+    allowedLocationIds,
     active: u.active,
     createdAt: u.createdAt,
     updatedAt: u.updatedAt,
@@ -309,7 +314,7 @@ function resolveSessionUser(store: LocalStoreData, token: string | null): UserPr
 }
 
 function canManageLocation(user: UserProfile, locationId: string): boolean {
-  return user.role === 'central_admin' || user.branchId === locationId;
+  return canUserAccessLocation(user, locationId);
 }
 
 function createDefaultStore(): LocalStoreData {
@@ -638,6 +643,7 @@ async function executeLocalApiRequest(
       displayName,
       role: 'central_admin',
       branchId: '',
+      allowedLocationIds: [],
       active: true,
       passwordSalt: salt,
       passwordHash: hash,
@@ -708,7 +714,11 @@ async function executeLocalApiRequest(
       hasCustomMasterDeletePassword: Boolean(
         store.masterDeletePasswordSalt && store.masterDeletePasswordHash
       ),
-      locations: store.locations,
+      currentUser: user,
+      locations: store.locations.map((l) => ({
+        ...l,
+        sections: Array.isArray(l.sections) ? l.sections : [],
+      })),
       items: store.items.map(withCatalogPhoto),
       stockLevels: store.stockLevels,
       opnameSessions: store.opnameSessions.slice(0, 365),
@@ -732,8 +742,6 @@ async function executeLocalApiRequest(
     const displayName = String(payload.displayName ?? '').trim().slice(0, 100);
     const password = String(payload.password ?? '');
     const role = payload.role as UserRole;
-    const branchId =
-      role === 'central_admin' ? '' : String(payload.branchId ?? '').trim().slice(0, 64);
 
     if (userId.length < 3) return { status: 400, body: { error: 'ID akun minimal 3 karakter.' } };
     if (store.users.some((u) => u.id === userId)) {
@@ -748,9 +756,25 @@ async function executeLocalApiRequest(
     if (!VALID_ROLES.includes(role)) {
       return { status: 400, body: { error: 'Level akses tidak valid.' } };
     }
-    if (role !== 'central_admin' && !store.locations.some((l) => l.id === branchId)) {
-      return { status: 400, body: { error: 'Pilih lokasi cabang yang valid untuk akun cabang.' } };
+
+    const validLocIds = new Set(store.locations.map((l) => l.id));
+    let allowedLocationIds: string[] = [];
+    if (role !== 'central_admin') {
+      if (Array.isArray(payload.allowedLocationIds)) {
+        const seen = new Set<string>();
+        for (const rawId of payload.allowedLocationIds as unknown[]) {
+          const clean = String(rawId ?? '').trim().slice(0, 64);
+          if (clean && validLocIds.has(clean) && !seen.has(clean)) {
+            seen.add(clean);
+            allowedLocationIds.push(clean);
+          }
+        }
+      } else if (typeof payload.branchId === 'string' && payload.branchId.trim()) {
+        const clean = payload.branchId.trim().slice(0, 64);
+        if (validLocIds.has(clean)) allowedLocationIds = [clean];
+      }
     }
+    const branchId = allowedLocationIds[0] || '';
 
     const now = new Date().toISOString();
     const { salt, hash } = await hashPasswordWeb(password);
@@ -759,6 +783,7 @@ async function executeLocalApiRequest(
       displayName,
       role,
       branchId,
+      allowedLocationIds,
       active: true,
       passwordSalt: salt,
       passwordHash: hash,
@@ -787,12 +812,6 @@ async function executeLocalApiRequest(
         ? String(payload.displayName).trim().slice(0, 100)
         : target.displayName;
     const nextRole = payload.role !== undefined ? (payload.role as UserRole) : target.role;
-    const nextBranchId =
-      nextRole === 'central_admin'
-        ? ''
-        : payload.branchId !== undefined
-          ? String(payload.branchId).trim().slice(0, 64)
-          : target.branchId;
     const nextActive = typeof payload.active === 'boolean' ? payload.active : target.active;
     const nextPassword =
       typeof payload.password === 'string' && payload.password.length > 0 ? payload.password : null;
@@ -812,9 +831,32 @@ async function executeLocalApiRequest(
       return { status: 400, body: { error: 'Password baru minimal 6 karakter.' } };
     }
 
+    const validLocIds = new Set(store.locations.map((l) => l.id));
+    let nextAllowedLocationIds: string[] = [];
+    if (nextRole !== 'central_admin') {
+      if (Array.isArray(payload.allowedLocationIds)) {
+        const seen = new Set<string>();
+        for (const rawId of payload.allowedLocationIds as unknown[]) {
+          const clean = String(rawId ?? '').trim().slice(0, 64);
+          if (clean && validLocIds.has(clean) && !seen.has(clean)) {
+            seen.add(clean);
+            nextAllowedLocationIds.push(clean);
+          }
+        }
+      } else if (payload.branchId !== undefined) {
+        const clean = String(payload.branchId ?? '').trim().slice(0, 64);
+        nextAllowedLocationIds = clean && validLocIds.has(clean) ? [clean] : [];
+      } else {
+        nextAllowedLocationIds = getUserAllowedLocationIds(target).filter((id) =>
+          validLocIds.has(id)
+        );
+      }
+    }
+
     target.displayName = nextDisplayName || target.displayName;
     target.role = nextRole;
-    target.branchId = nextBranchId;
+    target.allowedLocationIds = nextAllowedLocationIds;
+    target.branchId = nextAllowedLocationIds[0] || '';
     target.active = nextActive;
     if (nextPassword) {
       const { salt, hash } = await hashPasswordWeb(nextPassword);
@@ -918,6 +960,7 @@ async function executeLocalApiRequest(
     const name = String(payload.name ?? '').trim().slice(0, 100);
     const city = String(payload.city ?? '').trim().slice(0, 80);
     const address = String(payload.address ?? '').trim().slice(0, 250);
+    const sections = sanitizeLocationSections(payload.sections);
 
     if (code.length < 2) return { status: 400, body: { error: 'Kode lokasi minimal 2 karakter.' } };
     if (store.locations.some((l) => l.code === code)) {
@@ -932,6 +975,7 @@ async function executeLocalApiRequest(
       name,
       city,
       address,
+      sections,
       active: true,
       createdBy: user.id,
       createdAt: now,
@@ -961,14 +1005,18 @@ async function executeLocalApiRequest(
     }
 
     const remainingLocations = store.locations.filter((l) => l.id !== locId);
-    const fallbackLoc = remainingLocations.find((l) => l.active) || remainingLocations[0];
     const now = new Date().toISOString();
-    let reassignedUsersCount = 0;
+    let affectedUsersCount = 0;
     for (const u of store.users) {
-      if (u.role !== 'central_admin' && u.branchId === locId && fallbackLoc) {
-        u.branchId = fallbackLoc.id;
-        u.updatedAt = now;
-        reassignedUsersCount++;
+      if (u.role !== 'central_admin') {
+        const currentAllowed = getUserAllowedLocationIds(u);
+        if (currentAllowed.includes(locId)) {
+          const nextAllowed = currentAllowed.filter((id) => id !== locId);
+          u.allowedLocationIds = nextAllowed;
+          u.branchId = nextAllowed[0] || '';
+          u.updatedAt = now;
+          affectedUsersCount++;
+        }
       }
     }
 
@@ -984,8 +1032,8 @@ async function executeLocalApiRequest(
         deletedLocationId: locId,
         deletedLocationName: target.name,
         deletedStockCount,
-        reassignedUsersCount,
-        fallbackLocationName: fallbackLoc?.name || '',
+        reassignedUsersCount: affectedUsersCount,
+        fallbackLocationName: '',
       },
     };
   }
@@ -1007,9 +1055,15 @@ async function executeLocalApiRequest(
     }
     if (typeof payload.city === 'string') loc.city = payload.city.trim().slice(0, 80);
     if (typeof payload.address === 'string') loc.address = payload.address.trim().slice(0, 250);
+    if (payload.sections !== undefined) {
+      loc.sections = sanitizeLocationSections(payload.sections);
+    }
     loc.updatedAt = new Date().toISOString();
     await saveLocalStore(store);
-    return { status: 200, body: { location: loc } };
+    return {
+      status: 200,
+      body: { location: { ...loc, sections: Array.isArray(loc.sections) ? loc.sections : [] } },
+    };
   }
 
   // --- Master Items ---
@@ -1024,7 +1078,7 @@ async function executeLocalApiRequest(
     const description = String(payload.description ?? '').trim().slice(0, 400);
     const photoUrl = sanitizePhotoUrl(payload.photoUrl);
     const initialStocks = Array.isArray(payload.initialStocks)
-      ? (payload.initialStocks as { locationId?: string; qty?: number }[])
+      ? (payload.initialStocks as { locationId?: string; qty?: number; section?: string }[])
       : [];
 
     if (kodeStok.length < 2) return { status: 400, body: { error: 'Kode Stok minimal 2 karakter.' } };
@@ -1041,7 +1095,7 @@ async function executeLocalApiRequest(
       return { status: 200, body: { deduplicated: true } };
     }
 
-    const initialByLoc = new Map<string, number>();
+    const initialByLoc = new Map<string, { qty: number; section: string }>();
     for (const entry of initialStocks) {
       const locId = String(entry.locationId ?? '').trim();
       if (!locId) continue;
@@ -1056,7 +1110,8 @@ async function executeLocalApiRequest(
         };
       }
       if (parsedQty > 0 && !initialByLoc.has(locId)) {
-        initialByLoc.set(locId, parsedQty);
+        const section = String(entry.section ?? '').trim().slice(0, 60);
+        initialByLoc.set(locId, { qty: parsedQty, section });
       }
     }
 
@@ -1077,7 +1132,7 @@ async function executeLocalApiRequest(
     };
     store.items.push(item);
 
-    for (const [locId, qty] of initialByLoc.entries()) {
+    for (const [locId, { qty, section }] of initialByLoc.entries()) {
       if (!store.locations.some((l) => l.id === locId)) continue;
       if (!canManageLocation(user, locId)) continue;
 
@@ -1098,7 +1153,9 @@ async function executeLocalApiRequest(
         qtyAfter: qty,
         referenceCode: `INIT-${kodeStok}`,
         transferId: '',
-        notes: 'Stok awal saat input barang baru',
+        notes: section
+          ? `[Bagian: ${section}] Stok awal saat input barang baru`
+          : 'Stok awal saat input barang baru',
         actorId: user.id,
         actorName: user.displayName,
         createdAt: now,

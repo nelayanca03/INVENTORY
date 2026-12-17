@@ -3,6 +3,7 @@ import { AlertTriangle, CloudOff, Download, Search, Trash2, X } from 'lucide-rea
 import {
   MUTATION_TYPE_LABELS,
   formatSyncDelay,
+  getUserAllowedLocationIds,
   type LocationDoc,
   type MutationType,
   type StockMutation,
@@ -166,7 +167,7 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
     if (profile.role === 'central_admin') {
       setClearScope(locationFilter !== 'all' ? locationFilter : 'all');
     } else {
-      setClearScope(profile.branchId || '');
+      setClearScope(getUserAllowedLocationIds(profile)[0] || '');
     }
     setClearModalOpen(true);
   };

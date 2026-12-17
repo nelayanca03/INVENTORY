@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { Upload, X } from 'lucide-react';
 import {
   SCHEMA_LIMITS,
+  canUserAccessLocation,
   sanitizeKodeStok,
   type InventoryItem,
   type LocationDoc,
@@ -49,7 +50,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
   const [photoTab, setPhotoTab] = useState<'upload' | 'preset' | 'url'>('upload');
 
   const manageableLocations = locations.filter(
-    (loc) => loc.active && (profile.role === 'central_admin' || loc.id === profile.branchId)
+    (loc) => loc.active && canUserAccessLocation(profile, loc.id)
   );
 
   const [initialQtys, setInitialQtys] = useState<Record<string, string>>(() => {
@@ -59,6 +60,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     }
     return map;
   });
+  const [initialSections, setInitialSections] = useState<Record<string, string>>({});
 
   const [submitting, setSubmitting] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
@@ -122,7 +124,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
       }
     }
 
-    const validatedInitialStocks: { locationId: string; qty: number }[] = [];
+    const validatedInitialStocks: { locationId: string; qty: number; section?: string }[] = [];
     if (mode === 'create') {
       for (const loc of manageableLocations) {
         const rawQty = (initialQtys[loc.id] ?? '').trim();
@@ -132,7 +134,12 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
           return;
         }
         if (parsedQty > 0) {
-          validatedInitialStocks.push({ locationId: loc.id, qty: parsedQty });
+          const chosenSection = (initialSections[loc.id] || '').trim();
+          validatedInitialStocks.push({
+            locationId: loc.id,
+            qty: parsedQty,
+            ...(chosenSection ? { section: chosenSection } : {}),
+          });
         }
       }
     }
@@ -494,30 +501,57 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                 <span className="text-xs text-slate-500">Otomatis mengisi Awal &amp; Fisik</span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {manageableLocations.map((loc) => (
-                  <div
-                    key={loc.id}
-                    className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg border border-slate-200 bg-slate-50/70"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium text-slate-900 truncate">{loc.name}</div>
-                      <div className="text-[11px] font-mono text-slate-500">{loc.code}</div>
+                {manageableLocations.map((loc) => {
+                  const locSections = loc.sections || [];
+                  return (
+                    <div
+                      key={loc.id}
+                      className="flex flex-col gap-2 px-3 py-2.5 rounded-lg border border-slate-200 bg-slate-50/70"
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-slate-900 truncate">
+                            {loc.name}
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-500">{loc.code}</div>
+                        </div>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          value={initialQtys[loc.id] ?? '0'}
+                          onChange={(e) => {
+                            const digits = e.target.value.replace(/[^0-9]/g, '').slice(0, 8);
+                            setInitialQtys((prev) => ({ ...prev, [loc.id]: digits }));
+                          }}
+                          onWheel={(e) => e.currentTarget.blur()}
+                          aria-label={`Stok awal ${loc.name}`}
+                          className="w-24 px-2.5 py-1.5 text-sm font-mono tabular-nums text-right bg-white border border-slate-200 rounded-md"
+                        />
+                      </div>
+                      {locSections.length > 0 && (
+                        <select
+                          value={initialSections[loc.id] || ''}
+                          onChange={(e) =>
+                            setInitialSections((prev) => ({
+                              ...prev,
+                              [loc.id]: e.target.value,
+                            }))
+                          }
+                          aria-label={`Bagian ${loc.name}`}
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md text-slate-700"
+                        >
+                          <option value="">Bagian (Opsional)</option>
+                          {locSections.map((sec) => (
+                            <option key={sec} value={sec}>
+                              Bagian: {sec}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                     </div>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      pattern="[0-9]*"
-                      value={initialQtys[loc.id] ?? '0'}
-                      onChange={(e) => {
-                        const digits = e.target.value.replace(/[^0-9]/g, '').slice(0, 8);
-                        setInitialQtys((prev) => ({ ...prev, [loc.id]: digits }));
-                      }}
-                      onWheel={(e) => e.currentTarget.blur()}
-                      aria-label={`Stok awal ${loc.name}`}
-                      className="w-24 px-2.5 py-1.5 text-sm font-mono tabular-nums text-right bg-white border border-slate-200 rounded-md"
-                    />
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}

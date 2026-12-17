@@ -1,7 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { ArrowRight, X } from 'lucide-react';
+import { ArrowRight, Layers, X } from 'lucide-react';
 import {
   SCHEMA_LIMITS,
+  canUserAccessLocation,
   computeSaldoAkhir,
   type InventoryItem,
   type LocationDoc,
@@ -53,11 +54,8 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
   onSaved,
 }) => {
   const manageableLocations = useMemo(
-    () =>
-      locations.filter(
-        (loc) => loc.active && (profile.role === 'central_admin' || loc.id === profile.branchId)
-      ),
-    [locations, profile.role, profile.branchId]
+    () => locations.filter((loc) => loc.active && canUserAccessLocation(profile, loc.id)),
+    [locations, profile]
   );
 
   const initialLocId =
@@ -67,12 +65,21 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
 
   const submitLockRef = useRef(false);
   const [locationId, setLocationId] = useState(initialLocId);
+  const [selectedSection, setSelectedSection] = useState('');
   const [mode, setMode] = useState<AdjustMode>('stock_in');
   const [amount, setAmount] = useState('');
   const [referenceCode, setReferenceCode] = useState('');
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const selectedLocation = useMemo(
+    () => manageableLocations.find((l) => l.id === locationId) || null,
+    [manageableLocations, locationId]
+  );
+  const locationSections = selectedLocation?.sections || [];
+  const activeSection =
+    selectedSection && locationSections.includes(selectedSection) ? selectedSection : '';
 
   const ledger = ledgerByKey.get(`${item.kodeStok}__${locationId}`);
   const currentSaldo = computeSaldoAkhir(ledger);
@@ -120,6 +127,15 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
     submitLockRef.current = true;
     setSubmitting(true);
     try {
+      const trimmedNotes = notes.trim();
+      const finalNotes = (
+        activeSection
+          ? trimmedNotes
+            ? `[Bagian: ${activeSection}] ${trimmedNotes}`
+            : `[Bagian: ${activeSection}]`
+          : trimmedNotes
+      ).slice(0, SCHEMA_LIMITS.notesMax);
+
       const res = await mutateOrQueue({
         method: 'POST',
         endpoint: '/api/stock/adjust',
@@ -129,7 +145,7 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
           mode,
           amount: parsedAmount,
           referenceCode: referenceCode.trim(),
-          notes: notes.trim(),
+          notes: finalNotes,
         },
         label: `Input stok ${item.kodeStok}`,
       });
@@ -193,22 +209,59 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
             <label className="block text-xs font-medium text-slate-700 mb-1.5">
               Lokasi Penyimpanan
             </label>
-            <select
-              value={locationId}
-              onChange={(e) => setLocationId(e.target.value)}
-              disabled={manageableLocations.length <= 1}
-              className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg disabled:bg-slate-50"
-            >
-              {manageableLocations.map((loc) => {
-                const l = ledgerByKey.get(`${item.kodeStok}__${loc.id}`);
-                return (
-                  <option key={loc.id} value={loc.id}>
-                    {loc.code} — {loc.name} (Saldo: {computeSaldoAkhir(l)} | Fisik: {l?.fisik ?? 0})
-                  </option>
-                );
-              })}
-            </select>
+            {manageableLocations.length === 0 ? (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
+                Akun Anda belum memiliki akses ke lokasi mana pun (0 lokasi). Hubungi Admin Pusat.
+              </div>
+            ) : (
+              <select
+                value={locationId}
+                onChange={(e) => {
+                  setLocationId(e.target.value);
+                  setSelectedSection('');
+                }}
+                disabled={manageableLocations.length <= 1}
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg disabled:bg-slate-50"
+              >
+                {manageableLocations.map((loc) => {
+                  const l = ledgerByKey.get(`${item.kodeStok}__${loc.id}`);
+                  return (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.code} — {loc.name} (Saldo: {computeSaldoAkhir(l)} | Fisik: {l?.fisik ?? 0})
+                    </option>
+                  );
+                })}
+              </select>
+            )}
           </div>
+
+          {locationSections.length > 0 && (
+            <div>
+              <label className="flex items-center gap-1.5 text-xs font-medium text-slate-700 mb-1.5">
+                <Layers className="w-3.5 h-3.5 text-blue-600" />
+                Bagian yang Diinput
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {locationSections.map((sec) => {
+                  const isSelected = activeSection === sec;
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => setSelectedSection(isSelected ? '' : sec)}
+                      className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-blue-600 border-blue-600 text-white'
+                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-blue-400 hover:bg-blue-50/50'
+                      }`}
+                    >
+                      {sec}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5">
@@ -312,7 +365,7 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={submitting || projectedValue < 0 || amount === ''}
+              disabled={submitting || !locationId || projectedValue < 0 || amount === ''}
               className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50"
             >
               {submitting ? 'Menyimpan...' : 'Simpan Pencatatan'}

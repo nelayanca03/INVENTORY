@@ -1,11 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Eye, EyeOff, Lock, Trash2, X } from 'lucide-react';
-import type {
-  InventoryItem,
-  LocationDoc,
-  OpnameSession,
-  StockLedger,
-  UserProfile,
+import {
+  canUserAccessLocation,
+  type InventoryItem,
+  type LocationDoc,
+  type OpnameSession,
+  type StockLedger,
+  type UserProfile,
 } from '../types';
 import { formatErrorMessage, sendAuthenticatedMutation } from '../lib/apiClient';
 import { ItemPhoto } from './ItemPhoto';
@@ -39,9 +40,8 @@ export const DeleteDataModal: React.FC<DeleteDataModalProps> = ({
   const isAdmin = profile.role === 'central_admin';
 
   const manageableLocations = useMemo(
-    () =>
-      locations.filter((l) => isAdmin || l.id === profile.branchId),
-    [locations, isAdmin, profile.branchId]
+    () => locations.filter((l) => canUserAccessLocation(profile, l.id)),
+    [locations, profile]
   );
 
   const [scope, setScope] = useState<'locations' | 'all'>('locations');

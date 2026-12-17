@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import {
   ROLE_LABELS,
+  getUserAllowedLocationIds,
   type AppSnapshot,
   type InventoryItem,
   type StockLedger,
@@ -151,6 +152,24 @@ export default function App() {
         }
         const data = await fetchSnapshot();
         setSnapshot(data);
+        if (data.currentUser) {
+          const freshUser = data.currentUser;
+          setProfile((prev) => {
+            if (!prev) return prev;
+            const prevLocs = getUserAllowedLocationIds(prev).join(',');
+            const nextLocs = getUserAllowedLocationIds(freshUser).join(',');
+            if (
+              prev.id === freshUser.id &&
+              prev.displayName === freshUser.displayName &&
+              prev.role === freshUser.role &&
+              prev.branchId === freshUser.branchId &&
+              prevLocs === nextLocs
+            ) {
+              return prev;
+            }
+            return freshUser;
+          });
+        }
         await saveCachedSnapshot(data);
         await refreshPendingOps();
       } catch (err) {
@@ -167,9 +186,11 @@ export default function App() {
     [refreshPendingOps, showToast]
   );
 
+  const profileId = profile?.id || null;
+
   // Sync queued offline actions automatically whenever connectivity is restored
   useEffect(() => {
-    if (!profile || !isBrowserOnline || isManualOffline) return;
+    if (!profileId || !isBrowserOnline || isManualOffline) return;
     let active = true;
     flushOfflineQueue().then(async ({ syncedCount, failedCount }) => {
       if (!active) return;
@@ -186,17 +207,17 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [profile, isBrowserOnline, isManualOffline, refreshPendingOps, refreshSnapshot, showToast]);
+  }, [profileId, isBrowserOnline, isManualOffline, refreshPendingOps, refreshSnapshot, showToast]);
 
   // Initial load + real-time SSE sync after login
   useEffect(() => {
-    if (!profile) return;
+    if (!profileId) return;
     void refreshSnapshot(false);
     const unsubscribe = subscribeLiveEvents(() => {
       void refreshSnapshot(true);
     });
     return unsubscribe;
-  }, [profile, refreshSnapshot]);
+  }, [profileId, refreshSnapshot]);
 
   // Project any pending offline operations optimistically onto the UI snapshot
   // without touching the online server until connectivity returns
@@ -229,8 +250,18 @@ export default function App() {
   const assignedBranchName = useMemo(() => {
     if (!profile) return '';
     if (profile.role === 'central_admin') return 'Semua Cabang';
-    const found = displaySnapshot.locations.find((l) => l.id === profile.branchId);
-    return found ? `${found.code} — ${found.name}` : profile.branchId || 'Cabang';
+    const allowedIds = getUserAllowedLocationIds(profile).filter((id) =>
+      displaySnapshot.locations.some((l) => l.id === id)
+    );
+    if (allowedIds.length === 0) return '0 Lokasi';
+    if (allowedIds.length === 1) {
+      const found = displaySnapshot.locations.find((l) => l.id === allowedIds[0]);
+      return found ? `${found.code} — ${found.name}` : allowedIds[0];
+    }
+    const codes = allowedIds
+      .map((id) => displaySnapshot.locations.find((l) => l.id === id)?.code || id)
+      .slice(0, 3);
+    return `${allowedIds.length} Lokasi (${codes.join(', ')}${allowedIds.length > 3 ? '…' : ''})`;
   }, [profile, displaySnapshot.locations]);
 
   const handleToggleOfflineMode = async () => {

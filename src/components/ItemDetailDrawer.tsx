@@ -2,6 +2,7 @@ import React from 'react';
 import { ArrowLeftRight, Edit3, PlusCircle, X } from 'lucide-react';
 import {
   MUTATION_TYPE_LABELS,
+  canUserAccessLocation,
   computeSaldoAkhir,
   formatLedgerQty,
   type InventoryItem,
@@ -137,8 +138,7 @@ export const ItemDetailDrawer: React.FC<ItemDetailDrawerProps> = ({
                 const saldo = computeSaldoAkhir(l);
                 const fisik = l?.fisik ?? 0;
                 const diff = fisik - saldo;
-                const canEditLoc =
-                  profile.role === 'central_admin' || profile.branchId === loc.id;
+                const canEditLoc = canUserAccessLocation(profile, loc.id);
                 return (
                   <div
                     key={loc.id}

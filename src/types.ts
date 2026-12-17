@@ -25,7 +25,8 @@ export interface UserProfile {
   id: string; // Login ID
   displayName: string;
   role: UserRole;
-  branchId: string;
+  branchId: string; // Legacy primary location ID (first of allowedLocationIds or '')
+  allowedLocationIds?: string[]; // 0, 1, or multiple location IDs for non-central-admin
   active: boolean;
   createdAt: string;
   updatedAt: string;
@@ -37,6 +38,7 @@ export interface LocationDoc {
   name: string;
   city: string;
   address: string;
+  sections?: string[]; // Bagian / area within this location (e.g. Dapur, Bar, Gudang)
   active: boolean;
   createdBy: string;
   createdAt: string;
@@ -163,6 +165,7 @@ export interface AppSnapshot {
   periodLabel: string;
   allowInsufficientStockTransfer?: boolean;
   hasCustomMasterDeletePassword?: boolean;
+  currentUser?: UserProfile;
   locations: LocationDoc[];
   items: InventoryItem[];
   stockLevels: StockLedger[];
@@ -222,6 +225,44 @@ export function sanitizeLocationCode(raw: string): string {
     .replace(/\s+/g, '-')
     .replace(/[^A-Z0-9-]/g, '')
     .slice(0, SCHEMA_LIMITS.locationCodeMax);
+}
+
+export function sanitizeLocationSections(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    const clean = String(item ?? '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .slice(0, 60);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(clean);
+    if (result.length >= 50) break;
+  }
+  return result;
+}
+
+export function getUserAllowedLocationIds(
+  user: Pick<UserProfile, 'role' | 'branchId' | 'allowedLocationIds'>
+): string[] {
+  if (user.role === 'central_admin') return [];
+  if (Array.isArray(user.allowedLocationIds)) {
+    return user.allowedLocationIds.filter((id) => typeof id === 'string' && id.trim().length > 0);
+  }
+  return user.branchId ? [user.branchId] : [];
+}
+
+export function canUserAccessLocation(
+  user: Pick<UserProfile, 'role' | 'branchId' | 'allowedLocationIds'>,
+  locationId: string
+): boolean {
+  if (user.role === 'central_admin') return true;
+  if (!locationId) return false;
+  return getUserAllowedLocationIds(user).includes(locationId);
 }
 
 export function computeSaldoAkhir(ledger?: StockLedger | null): number {

@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import {
   SCHEMA_LIMITS,
+  canUserAccessLocation,
   computeSaldoAkhir,
   type InventoryItem,
   type LocationDoc,
@@ -89,11 +90,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   onOpenOpnameView,
 }) => {
   const activeLocations = useMemo(() => locations.filter((l) => l.active), [locations]);
+  const accessibleLocations = useMemo(
+    () => activeLocations.filter((l) => canUserAccessLocation(profile, l.id)),
+    [activeLocations, profile]
+  );
 
-  const defaultLoc =
-    profile.role !== 'central_admin' && profile.branchId
-      ? profile.branchId
-      : activeLocations[0]?.id || '';
+  const defaultLoc = accessibleLocations[0]?.id || '';
 
   const [selectedLocationId, setSelectedLocationId] = useState<string>(defaultLoc);
   const [dateRange, setDateRange] = useState<DateRangeValue>(() => {
@@ -114,18 +116,17 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [opnameError, setOpnameError] = useState<string | null>(null);
 
   const effectiveLocationId =
-    selectedLocationId && activeLocations.some((l) => l.id === selectedLocationId)
+    selectedLocationId && accessibleLocations.some((l) => l.id === selectedLocationId)
       ? selectedLocationId
-      : activeLocations[0]?.id || '';
+      : accessibleLocations[0]?.id || '';
 
   const selectedLocation = useMemo(
-    () => activeLocations.find((l) => l.id === effectiveLocationId) || null,
-    [activeLocations, effectiveLocationId]
+    () => accessibleLocations.find((l) => l.id === effectiveLocationId) || null,
+    [accessibleLocations, effectiveLocationId]
   );
 
   const canOpnameLocation =
-    Boolean(effectiveLocationId) &&
-    (profile.role === 'central_admin' || profile.branchId === effectiveLocationId);
+    Boolean(effectiveLocationId) && canUserAccessLocation(profile, effectiveLocationId);
 
   const rangeStart = dateRange.start || getTodayIso();
   const rangeEnd = dateRange.end || rangeStart;
@@ -409,22 +410,28 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 <MapPin className="w-3.5 h-3.5 text-blue-600" />
                 Pilih Lokasi
               </label>
-              <select
-                id="inv-location-select"
-                value={effectiveLocationId}
-                disabled={opnameMode}
-                onChange={(e) => {
-                  setSelectedLocationId(e.target.value);
-                  setOpnameError(null);
-                }}
-                className="w-full px-3 py-2 text-sm font-medium bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 disabled:bg-slate-50"
-              >
-                {activeLocations.map((loc) => (
-                  <option key={loc.id} value={loc.id}>
-                    {loc.code} — {loc.name}
-                  </option>
-                ))}
-              </select>
+              {accessibleLocations.length === 0 ? (
+                <div className="w-full px-3 py-2 text-xs font-medium bg-amber-50 border border-amber-200 rounded-lg text-amber-800">
+                  0 Lokasi — Belum ada akses lokasi
+                </div>
+              ) : (
+                <select
+                  id="inv-location-select"
+                  value={effectiveLocationId}
+                  disabled={opnameMode || accessibleLocations.length <= 1}
+                  onChange={(e) => {
+                    setSelectedLocationId(e.target.value);
+                    setOpnameError(null);
+                  }}
+                  className="w-full px-3 py-2 text-sm font-medium bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 disabled:bg-slate-50"
+                >
+                  {accessibleLocations.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.code} — {loc.name}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
 
             <div>
@@ -583,8 +590,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         </div>
       </div>
 
-      {/* Empty Catalog State */}
-      {items.length === 0 ? (
+      {/* No Accessible Location State OR Empty Catalog State */}
+      {accessibleLocations.length === 0 ? (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl p-8 text-center max-w-2xl mx-auto">
+          <h3 className="text-base font-semibold text-amber-950">
+            Akun Anda Belum Memiliki Akses Lokasi (0 Lokasi)
+          </h3>
+          <p className="mt-2 text-xs text-amber-800 max-w-md mx-auto">
+            Hubungi Admin Pusat pada menu Cabang &amp; Akun untuk memilih satu atau lebih lokasi
+            yang dapat Anda akses.
+          </p>
+        </div>
+      ) : items.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-xl p-10 text-center max-w-2xl mx-auto">
           <h3 className="text-base font-semibold text-slate-900">
             Daftar Inventory masih kosong
