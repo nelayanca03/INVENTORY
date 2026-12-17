@@ -1,8 +1,19 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ArrowRight, KeyRound, Lock, RefreshCw, ShieldCheck, User as UserIcon } from 'lucide-react';
+import {
+  ArrowRight,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  RefreshCw,
+  ShieldCheck,
+  User as UserIcon,
+} from 'lucide-react';
 import type { UserProfile } from '../types';
 import {
+  ApiRequestError,
   fetchAuthStatus,
+  formatErrorMessage,
   loginWithIdPassword,
   setupInitialAdmin,
 } from '../lib/apiClient';
@@ -16,26 +27,35 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [checkingStatus, setCheckingStatus] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
   const [connectionWarning, setConnectionWarning] = useState<string | null>(null);
+  const [infoNotice, setInfoNotice] = useState<string | null>(null);
 
   const [userId, setUserId] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorIsConnection, setErrorIsConnection] = useState(false);
 
   const checkStatus = useCallback(async () => {
     setCheckingStatus(true);
     setConnectionWarning(null);
+    setError(null);
+    setErrorIsConnection(false);
     try {
       const res = await fetchAuthStatus();
-      setSetupRequired(res.setupRequired);
+      setSetupRequired(Boolean(res.setupRequired));
+      if (res.setupRequired) {
+        setInfoNotice(null);
+      }
     } catch (err) {
       setSetupRequired(false);
       setConnectionWarning(
-        err instanceof Error
-          ? err.message
-          : 'Tidak dapat terhubung ke server aplikasi. Coba muat ulang halaman.'
+        formatErrorMessage(
+          err,
+          'Tidak dapat terhubung ke server aplikasi. Coba muat ulang halaman.'
+        )
       );
     } finally {
       setCheckingStatus(false);
@@ -49,8 +69,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setErrorIsConnection(false);
+    setInfoNotice(null);
 
     if (setupRequired) {
+      if (password.length < 6) {
+        setError('Password minimal 6 karakter.');
+        return;
+      }
       if (password !== confirmPassword) {
         setError('Konfirmasi password tidak cocok.');
         return;
@@ -64,7 +90,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         });
         onAuthenticated(res.user);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Gagal membuat akun Admin Pusat.');
+        if (err instanceof ApiRequestError && err.status === 409) {
+          setSetupRequired(false);
+          setInfoNotice(
+            'Akun Admin Pusat sudah terdaftar. Silakan masuk menggunakan ID dan password Anda.'
+          );
+        } else {
+          setError(formatErrorMessage(err, 'Gagal membuat akun Admin Pusat.'));
+          setErrorIsConnection(
+            err instanceof ApiRequestError ? err.isConnectionOrProxyError : err instanceof TypeError
+          );
+        }
       } finally {
         setSubmitting(false);
       }
@@ -79,7 +115,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       });
       onAuthenticated(res.user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'ID atau password salah.');
+      if (err instanceof ApiRequestError && err.setupRequired) {
+        setSetupRequired(true);
+        setConnectionWarning(null);
+        setInfoNotice(
+          'Belum ada akun Admin Pusat terdaftar di server. Lengkapi nama lengkap dan ulangi password di bawah untuk mengaktifkan akun Admin Pusat.'
+        );
+      } else {
+        setError(formatErrorMessage(err, 'ID atau password salah.'));
+        setErrorIsConnection(
+          err instanceof ApiRequestError ? err.isConnectionOrProxyError : err instanceof TypeError
+        );
+      }
     } finally {
       setSubmitting(false);
     }
@@ -148,9 +195,25 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                       </div>
                     )}
 
+                    {infoNotice && (
+                      <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs font-medium text-blue-900 leading-relaxed">
+                        {infoNotice}
+                      </div>
+                    )}
+
                     {error && (
-                      <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800">
-                        {error}
+                      <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800 space-y-2">
+                        <p className="leading-relaxed">{error}</p>
+                        {(errorIsConnection || connectionWarning) && (
+                          <button
+                            type="button"
+                            onClick={() => void checkStatus()}
+                            className="inline-flex items-center gap-1.5 font-semibold text-red-900 underline underline-offset-2 hover:text-red-700 cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Periksa Ulang Koneksi Server</span>
+                          </button>
+                        )}
                       </div>
                     )}
 
@@ -195,15 +258,27 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                       <div className="relative">
                         <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                         <input
-                          type="password"
+                          type={showPassword ? 'text' : 'password'}
                           required
-                          minLength={6}
+                          minLength={setupRequired ? 6 : 1}
                           autoComplete={setupRequired ? 'new-password' : 'current-password'}
                           value={password}
                           onChange={(e) => setPassword(e.target.value)}
                           placeholder={setupRequired ? 'Minimal 6 karakter' : 'Masukkan password'}
-                          className="w-full pl-10 pr-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                          className="w-full pl-10 pr-10 py-2.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                         />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((prev) => !prev)}
+                          aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
+                          className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        >
+                          {showPassword ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
                       </div>
                     </div>
 
@@ -213,7 +288,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                           Ulangi Password
                         </label>
                         <input
-                          type="password"
+                          type={showPassword ? 'text' : 'password'}
                           required
                           minLength={6}
                           autoComplete="new-password"

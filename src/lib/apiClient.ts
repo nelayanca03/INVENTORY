@@ -25,10 +25,70 @@ export function isOfflineNow(): boolean {
   return manualOffline || (typeof navigator !== 'undefined' && !navigator.onLine);
 }
 
+export class ApiRequestError extends Error {
+  status: number;
+  setupRequired: boolean;
+  isConnectionOrProxyError: boolean;
+
+  constructor(
+    message: string,
+    options: {
+      status?: number;
+      setupRequired?: boolean;
+      isConnectionOrProxyError?: boolean;
+    } = {}
+  ) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = options.status ?? 0;
+    this.setupRequired = Boolean(options.setupRequired);
+    this.isConnectionOrProxyError = Boolean(options.isConnectionOrProxyError);
+  }
+}
+
+function extractReadableErrorMessage(raw: unknown): string | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed && trimmed !== '[object Object]' ? trimmed : null;
+  }
+  if (!raw || typeof raw !== 'object') return null;
+
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.error === 'string' && obj.error.trim()) {
+    return obj.error.trim();
+  }
+  if (obj.error && typeof obj.error === 'object') {
+    const nested = extractReadableErrorMessage(obj.error);
+    if (nested) return nested;
+  }
+  if (typeof obj.message === 'string' && obj.message.trim()) {
+    return obj.message.trim();
+  }
+  if (typeof obj.detail === 'string' && obj.detail.trim()) {
+    return obj.detail.trim();
+  }
+  if (typeof obj.status === 'string' && obj.status.trim()) {
+    return obj.status.trim();
+  }
+  return null;
+}
+
+export function formatErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error) {
+    const msg = err.message?.trim();
+    if (msg && msg !== '[object Object]') {
+      return msg;
+    }
+  }
+  const extracted = extractReadableErrorMessage(err);
+  return extracted || fallback;
+}
+
 async function rawFetchJson<T>(
   endpoint: string,
   options: { method?: string; body?: unknown; skipAuth?: boolean } = {}
 ): Promise<T> {
+  const method = options.method || 'GET';
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -37,22 +97,35 @@ async function rawFetchJson<T>(
     headers.Authorization = `Bearer ${memoryToken}`;
   }
 
-  const maxAttempts = 3;
+  const maxAttempts = 4;
   let lastStatus = 0;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const res = await fetch(endpoint, {
-      method: options.method || 'GET',
-      headers,
-      cache: 'no-store',
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-    });
+    let res: Response;
+    try {
+      res = await fetch(endpoint, {
+        method,
+        headers,
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      });
+    } catch (networkErr) {
+      if (method === 'GET' && attempt < maxAttempts) {
+        await new Promise((resolve) => window.setTimeout(resolve, attempt * 600));
+        continue;
+      }
+      throw networkErr;
+    }
 
     lastStatus = res.status;
+    const isFromAppApi = res.headers.get('x-stoklintas-api') === '1';
     const contentType = res.headers.get('content-type') || '';
     const isJson = contentType.includes('application/json');
     const data = (isJson ? await res.json().catch(() => ({})) : {}) as {
-      error?: string;
+      error?: unknown;
+      message?: unknown;
+      setupRequired?: boolean;
     } & T;
 
     if (res.ok) {
@@ -61,33 +134,53 @@ async function rawFetchJson<T>(
           await new Promise((resolve) => window.setTimeout(resolve, attempt * 700));
           continue;
         }
-        throw new Error(
-          'Respons server tidak sesuai format API. Muat ulang halaman lalu coba kembali.'
+        throw new ApiRequestError(
+          res.redirected
+            ? 'Sesi pratinjau aplikasi perlu diperbarui. Silakan muat ulang halaman lalu coba masuk kembali.'
+            : 'Respons server tidak sesuai format API. Muat ulang halaman lalu coba kembali.',
+          { status: res.status, isConnectionOrProxyError: true }
         );
       }
       return data;
     }
 
-    // If the proxy/container is mid-restart, it may briefly return non-JSON 404/502/503/504.
-    const isTransientProxyMiss =
-      !isJson && !data.error && [404, 502, 503, 504].includes(res.status);
-    if (isTransientProxyMiss && attempt < maxAttempts) {
+    const parsedMessage = extractReadableErrorMessage(data);
+
+    // If an upstream proxy/gateway/container is waking up or not routing /api/* to Express,
+    // retry transient status codes regardless of whether the proxy returned HTML or JSON.
+    const isUpstreamProxyError =
+      !isFromAppApi && [404, 405, 502, 503, 504].includes(res.status);
+    if (isUpstreamProxyError && attempt < maxAttempts) {
       await new Promise((resolve) => window.setTimeout(resolve, attempt * 700));
       continue;
     }
 
-    if (data.error) {
-      throw new Error(data.error);
-    }
-    if (res.status === 404 && !isJson) {
-      throw new Error(
-        'Server API belum merespons (404). Tunggu beberapa detik atau muat ulang halaman lalu coba lagi.'
+    if (isUpstreamProxyError) {
+      const detail = parsedMessage ? ` (${parsedMessage})` : '';
+      throw new ApiRequestError(
+        `Server API backend belum merespons (HTTP ${res.status})${detail}. Pastikan server aplikasi berjalan, lalu muat ulang halaman atau klik Hubungkan Ulang.`,
+        { status: res.status, isConnectionOrProxyError: true }
       );
     }
-    throw new Error(`Permintaan gagal (${res.status}).`);
+
+    if (parsedMessage) {
+      throw new ApiRequestError(parsedMessage, {
+        status: res.status,
+        setupRequired: Boolean(data.setupRequired),
+        isConnectionOrProxyError: res.status >= 500,
+      });
+    }
+
+    throw new ApiRequestError(`Permintaan gagal (HTTP ${res.status}).`, {
+      status: res.status,
+      isConnectionOrProxyError: res.status >= 500,
+    });
   }
 
-  throw new Error(`Permintaan gagal (${lastStatus || 503}).`);
+  throw new ApiRequestError(`Server belum merespons (HTTP ${lastStatus || 503}).`, {
+    status: lastStatus || 503,
+    isConnectionOrProxyError: true,
+  });
 }
 
 export async function fetchAuthStatus(): Promise<{

@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
@@ -195,8 +196,21 @@ function resolvePort(): number {
   return 3000;
 }
 
+function resolveDataDir(): string {
+  const preferred = path.resolve(process.cwd(), 'data');
+  try {
+    fs.mkdirSync(preferred, { recursive: true });
+    fs.accessSync(preferred, fs.constants.W_OK);
+    return preferred;
+  } catch {
+    const fallback = path.join(os.tmpdir(), 'stoklintas-data');
+    fs.mkdirSync(fallback, { recursive: true });
+    return fallback;
+  }
+}
+
 const PORT = resolvePort();
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = resolveDataDir();
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const DATA_FILE = path.join(DATA_DIR, 'inventory-store.json');
 const SESSION_SECRET =
@@ -505,9 +519,18 @@ function saveStoreAndBroadcast(): void {
   store.stockLevels = deduplicateStockLevels(store.stockLevels);
 
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmpFile = `${DATA_FILE}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf8');
-  fs.renameSync(tmpFile, DATA_FILE);
+  const tmpFile = `${DATA_FILE}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf8');
+    fs.renameSync(tmpFile, DATA_FILE);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
 
   const payload = `data: ${JSON.stringify({ type: 'sync', ts: Date.now() })}\n\n`;
   for (const res of sseClients) {
@@ -619,6 +642,7 @@ async function startServer(): Promise<void> {
 
   // Prevent browsers, proxies, or service workers from caching JSON API responses
   app.use('/api', (req, res, next) => {
+    res.setHeader('X-StokLintas-API', '1');
     if (!req.path.startsWith('/photos/')) {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
       res.setHeader('Pragma', 'no-cache');
@@ -707,6 +731,15 @@ async function startServer(): Promise<void> {
         return;
       }
       res.status(401).json({ error: 'ID atau password salah.' });
+      return;
+    }
+
+    if (!hasAnyAdmin()) {
+      res.status(409).json({
+        error:
+          'Belum ada akun Admin Pusat yang terdaftar di server. Silakan buat akun Admin Pusat terlebih dahulu.',
+        setupRequired: true,
+      });
       return;
     }
 
@@ -2277,6 +2310,29 @@ async function startServer(): Promise<void> {
   app.all('/api/*', (req, res) => {
     res.status(404).json({
       error: `Endpoint API tidak ditemukan: ${req.method} ${req.originalUrl}`,
+    });
+  });
+
+  // Global JSON error handler for /api/* so Express never returns HTML or raw error objects
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (!req.path.startsWith('/api')) {
+      next(err);
+      return;
+    }
+    const status =
+      typeof err === 'object' &&
+      err !== null &&
+      'status' in err &&
+      typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const isSyntaxError =
+      err instanceof SyntaxError && status >= 400 && status < 500;
+    console.error('[API Error]', req.method, req.originalUrl, err);
+    res.status(status >= 400 && status < 600 ? status : 500).json({
+      error: isSyntaxError
+        ? 'Format data permintaan tidak valid (JSON).'
+        : 'Terjadi gangguan pada server saat memproses permintaan. Silakan coba lagi.',
     });
   });
 
