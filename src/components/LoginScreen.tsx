@@ -14,6 +14,7 @@ import {
   ApiRequestError,
   fetchAuthStatus,
   formatErrorMessage,
+  isStandaloneMode,
   loginWithIdPassword,
   setupInitialAdmin,
 } from '../lib/apiClient';
@@ -26,6 +27,7 @@ interface LoginScreenProps {
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
   const [checkingStatus, setCheckingStatus] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
+  const [standaloneMode, setStandaloneMode] = useState(false);
   const [connectionWarning, setConnectionWarning] = useState<string | null>(null);
   const [infoNotice, setInfoNotice] = useState<string | null>(null);
 
@@ -45,6 +47,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     setErrorIsConnection(false);
     try {
       const res = await fetchAuthStatus();
+      setStandaloneMode(isStandaloneMode());
       setSetupRequired(Boolean(res.setupRequired));
       if (res.setupRequired) {
         setInfoNotice(null);
@@ -329,8 +332,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                 <span className="font-mono text-slate-900">Khusus Admin Pusat</span>
               </div>
               <div className="flex items-baseline justify-between">
-                <span>Mode Offline</span>
-                <span className="font-mono text-slate-900">Cache Lokal + Antrean Sync</span>
+                <span>Penyimpanan &amp; Offline</span>
+                <span className="font-mono text-slate-900">
+                  {standaloneMode ? 'Lokal Browser (Mandiri)' : 'Server + Cache Offline'}
+                </span>
               </div>
             </div>
           </div>

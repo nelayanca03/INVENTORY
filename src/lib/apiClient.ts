@@ -4,10 +4,15 @@ import {
   listOfflineOps,
   removeOfflineOp,
 } from './offlineStore';
+import {
+  handleLocalApiRequest,
+  subscribeLocalSync,
+} from './localEngine';
 
 // Session token is kept strictly in memory (never localStorage or sessionStorage)
 let memoryToken: string | null = null;
 let manualOffline = false;
+let backendMode: 'unknown' | 'server' | 'standalone' = 'unknown';
 
 export function setAuthToken(token: string | null): void {
   memoryToken = token;
@@ -15,6 +20,10 @@ export function setAuthToken(token: string | null): void {
 
 export function getAuthToken(): string | null {
   return memoryToken;
+}
+
+export function isStandaloneMode(): boolean {
+  return backendMode === 'standalone';
 }
 
 export function setManualOfflineState(offline: boolean): void {
@@ -84,11 +93,42 @@ export function formatErrorMessage(err: unknown, fallback: string): string {
   return extracted || fallback;
 }
 
+async function runLocalFallback<T>(
+  endpoint: string,
+  method: string,
+  body: unknown,
+  skipAuth?: boolean
+): Promise<T> {
+  const result = await handleLocalApiRequest(
+    endpoint,
+    method,
+    (body && typeof body === 'object' ? body : undefined) as Record<string, unknown> | undefined,
+    skipAuth ? null : memoryToken
+  );
+
+  if (result.status >= 200 && result.status < 300) {
+    return result.body as T;
+  }
+
+  const msg = extractReadableErrorMessage(result.body) || `Permintaan gagal (${result.status}).`;
+  throw new ApiRequestError(msg, {
+    status: result.status,
+    setupRequired: Boolean(result.body.setupRequired),
+    isConnectionOrProxyError: false,
+  });
+}
+
 async function rawFetchJson<T>(
   endpoint: string,
   options: { method?: string; body?: unknown; skipAuth?: boolean } = {}
 ): Promise<T> {
   const method = options.method || 'GET';
+
+  if (backendMode === 'standalone' || (backendMode === 'unknown' && isOfflineNow())) {
+    if (backendMode === 'unknown') backendMode = 'standalone';
+    return runLocalFallback<T>(endpoint, method, options.body, options.skipAuth);
+  }
+
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -97,7 +137,7 @@ async function rawFetchJson<T>(
     headers.Authorization = `Bearer ${memoryToken}`;
   }
 
-  const maxAttempts = 4;
+  const maxAttempts = backendMode === 'server' ? 3 : 2;
   let lastStatus = 0;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -112,7 +152,7 @@ async function rawFetchJson<T>(
       });
     } catch (networkErr) {
       if (method === 'GET' && attempt < maxAttempts) {
-        await new Promise((resolve) => window.setTimeout(resolve, attempt * 600));
+        await new Promise((resolve) => window.setTimeout(resolve, attempt * 500));
         continue;
       }
       throw networkErr;
@@ -122,6 +162,25 @@ async function rawFetchJson<T>(
     const isFromAppApi = res.headers.get('x-stoklintas-api') === '1';
     const contentType = res.headers.get('content-type') || '';
     const isJson = contentType.includes('application/json');
+    const isAuthRedirect = res.redirected && res.url.includes('__cookie_check');
+
+    // Static hosting (Vercel / Netlify / GitHub Pages) returns 404/405 or static HTML
+    // without the X-StokLintas-API header. Switch seamlessly to built-in standalone mode.
+    const isStaticHostNoBackend =
+      backendMode === 'unknown' &&
+      !isFromAppApi &&
+      !isAuthRedirect &&
+      ([404, 405].includes(res.status) || (res.ok && !isJson));
+
+    if (isStaticHostNoBackend) {
+      backendMode = 'standalone';
+      return runLocalFallback<T>(endpoint, method, options.body, options.skipAuth);
+    }
+
+    if (isFromAppApi) {
+      backendMode = 'server';
+    }
+
     const data = (isJson ? await res.json().catch(() => ({})) : {}) as {
       error?: unknown;
       message?: unknown;
@@ -131,11 +190,11 @@ async function rawFetchJson<T>(
     if (res.ok) {
       if (!isJson) {
         if (attempt < maxAttempts) {
-          await new Promise((resolve) => window.setTimeout(resolve, attempt * 700));
+          await new Promise((resolve) => window.setTimeout(resolve, attempt * 600));
           continue;
         }
         throw new ApiRequestError(
-          res.redirected
+          isAuthRedirect
             ? 'Sesi pratinjau aplikasi perlu diperbarui. Silakan muat ulang halaman lalu coba masuk kembali.'
             : 'Respons server tidak sesuai format API. Muat ulang halaman lalu coba kembali.',
           { status: res.status, isConnectionOrProxyError: true }
@@ -146,16 +205,15 @@ async function rawFetchJson<T>(
 
     const parsedMessage = extractReadableErrorMessage(data);
 
-    // If an upstream proxy/gateway/container is waking up or not routing /api/* to Express,
-    // retry transient status codes regardless of whether the proxy returned HTML or JSON.
-    const isUpstreamProxyError =
-      !isFromAppApi && [404, 405, 502, 503, 504].includes(res.status);
-    if (isUpstreamProxyError && attempt < maxAttempts) {
+    // Retry transient upstream proxy / cold-start 502/503/504 errors
+    const isTransientProxyError =
+      !isFromAppApi && [502, 503, 504].includes(res.status);
+    if (isTransientProxyError && attempt < maxAttempts) {
       await new Promise((resolve) => window.setTimeout(resolve, attempt * 700));
       continue;
     }
 
-    if (isUpstreamProxyError) {
+    if (!isFromAppApi && [404, 405, 502, 503, 504].includes(res.status)) {
       const detail = parsedMessage ? ` (${parsedMessage})` : '';
       throw new ApiRequestError(
         `Server API backend belum merespons (HTTP ${res.status})${detail}. Pastikan server aplikasi berjalan, lalu muat ulang halaman atau klik Hubungkan Ulang.`,
@@ -289,18 +347,24 @@ export async function flushOfflineQueue(): Promise<{
 }
 
 /**
- * Subscribe to real-time server sync notifications using fetch streaming
- * with the in-memory Bearer token (no cookies or query-string tokens).
+ * Subscribe to real-time sync notifications:
+ * - Server Mode: SSE stream via fetch with in-memory Bearer token
+ * - Standalone Mode: BroadcastChannel cross-tab + local IndexedDB updates
  */
 export function subscribeLiveEvents(onSync: () => void): () => void {
+  if (backendMode === 'standalone') {
+    return subscribeLocalSync(onSync);
+  }
+
   const controller = new AbortController();
   let stopped = false;
 
   const connect = async () => {
-    if (stopped || !memoryToken || isOfflineNow()) return;
+    if (stopped || !memoryToken || isOfflineNow() || isStandaloneMode()) return;
     try {
       const response = await fetch('/api/events', {
         headers: { Authorization: `Bearer ${memoryToken}` },
+        credentials: 'same-origin',
         signal: controller.signal,
       });
       if (!response.ok || !response.body) return;
@@ -330,7 +394,7 @@ export function subscribeLiveEvents(onSync: () => void): () => void {
     } catch {
       // Reconnect quietly when back online
     }
-    if (!stopped) {
+    if (!stopped && !isStandaloneMode()) {
       window.setTimeout(() => void connect(), 4000);
     }
   };
