@@ -1,5 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
+  Building2,
   Calendar,
   CheckCircle2,
   ChevronLeft,
@@ -11,7 +14,6 @@ import {
   Minus,
   Plus,
   RotateCcw,
-  Save,
   Search,
   Trash2,
   X,
@@ -26,7 +28,7 @@ import {
   type StockLedger,
   type UserProfile,
 } from '../types';
-import { isOfflineNow, mutateOrQueue } from '../lib/apiClient';
+import { formatErrorMessage, isOfflineNow, mutateOrQueue } from '../lib/apiClient';
 import { ItemPhoto } from './ItemPhoto';
 import { DateRangePicker, getTodayIso, type DateRangeValue } from './DateRangePicker';
 
@@ -59,6 +61,19 @@ interface StoredOpnameDraft {
   tallies: Record<string, ItemTallyState>;
   sessionNotes: string;
   updatedAt: number;
+}
+
+interface CompletedSummary {
+  locationName: string;
+  locationCode: string;
+  checkDate: string;
+  checkedCount: number;
+  changedCount: number;
+  totalCountedQty: number;
+  netSelisih: number;
+  appliedToLiveStock: boolean;
+  queuedOffline: boolean;
+  completedAt: string;
 }
 
 const PAGE_SIZE = 15; // 3 columns x 5 rows = 15 item photo cards per page
@@ -134,7 +149,7 @@ function formatBreakdownNotes(steps: TallyStep[]): string {
 const LOG_ACTION_LABELS: Record<OpnameLogAction, string> = {
   add: 'Tambah (+)',
   subtract: 'Kurangi (-)',
-  save_opname: 'Simpan Opname',
+  save_opname: 'Opname Selesai',
 };
 
 export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
@@ -150,6 +165,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   onBackToInventory,
 }) => {
   const isAdmin = profile.role === 'central_admin';
+  const gridTopRef = useRef<HTMLDivElement | null>(null);
+
   const activeLocations = useMemo(() => locations.filter((l) => l.active), [locations]);
 
   const allowedLocations = useMemo(
@@ -160,14 +177,15 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     [activeLocations, profile.role, profile.branchId]
   );
 
-  // Admin can toggle between 3x5 Counting Grid and Admin Opname Log
+  // Admin can toggle between Opname Workspace and Admin Opname Log
   const [subView, setSubView] = useState<'grid' | 'logs'>('grid');
 
+  // Step 1: User MUST choose a location first before adding/subtracting stock
   const [selectedLocationId, setSelectedLocationId] = useState<string>(() => {
     if (initialLocationId && allowedLocations.some((l) => l.id === initialLocationId)) {
       return initialLocationId;
     }
-    return allowedLocations[0]?.id || '';
+    return '';
   });
 
   const [checkDate, setCheckDate] = useState<string>(() =>
@@ -178,6 +196,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     if (initialLocationId && allowedLocations.some((l) => l.id === initialLocationId)) {
       setSelectedLocationId(initialLocationId);
       setSubView('grid');
+      setCompletedSummary(null);
     }
   }, [initialLocationId, allowedLocations]);
 
@@ -187,10 +206,11 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     }
   }, [initialDate]);
 
+  // Ensure selectedLocationId stays valid if locations change
   const effectiveLocationId =
     selectedLocationId && allowedLocations.some((l) => l.id === selectedLocationId)
       ? selectedLocationId
-      : allowedLocations[0]?.id || '';
+      : '';
 
   const selectedLocation = useMemo(
     () => allowedLocations.find((l) => l.id === effectiveLocationId) || null,
@@ -209,9 +229,11 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
   const existingSavedSession = useMemo(
     () =>
-      opnameSessions.find(
-        (s) => s.locationId === effectiveLocationId && s.checkDate === checkDate
-      ) || null,
+      effectiveLocationId
+        ? opnameSessions.find(
+            (s) => s.locationId === effectiveLocationId && s.checkDate === checkDate
+          ) || null
+        : null,
     [opnameSessions, effectiveLocationId, checkDate]
   );
 
@@ -247,7 +269,9 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   const [cardSpotInput, setCardSpotInput] = useState<Record<string, string>>({});
   const [expandedSpotCard, setExpandedSpotCard] = useState<string | null>(null);
 
-  // Save & reset state
+  // Finish confirmation modal & completion state
+  const [showFinishModal, setShowFinishModal] = useState(false);
+  const [completedSummary, setCompletedSummary] = useState<CompletedSummary | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -263,7 +287,16 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   useEffect(() => {
     setError(null);
     setConfirmReset(false);
+    setLastActionBanner(null);
+    setShowFinishModal(false);
     setApplyToLiveStock(checkDate >= getTodayIso());
+
+    if (!effectiveLocationId) {
+      setTallies({});
+      setSessionNotes('');
+      setDraftRestored(false);
+      return;
+    }
 
     const stored = loadDraft(effectiveLocationId, checkDate);
     if (stored && Object.keys(stored.tallies).length > 0) {
@@ -357,6 +390,10 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
   // Apply + or - adjustment on an item during stock check
   const applyStep = (kodeStok: string, mode: 'add' | 'subtract', amount: number) => {
+    if (!effectiveLocationId) {
+      setError('Pilih lokasi pengecekan terlebih dahulu sebelum mengubah stok.');
+      return;
+    }
     const cleanAmount = Math.round(amount);
     if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) return;
 
@@ -387,7 +424,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       });
 
       setLastActionBanner(
-        `+${clampedAdd.toLocaleString('id-ID')} ${item?.unit || 'PCS'} pada [${kodeStok}] ${item?.name || ''}${spot ? ` (${spot})` : ''} → Total: ${after.toLocaleString('id-ID')}`
+        `+${clampedAdd.toLocaleString('id-ID')} ${item?.unit || 'PCS'} pada ${kodeStok} — ${item?.name || ''}${spot ? ` (${spot})` : ''} · Total cek: ${after.toLocaleString('id-ID')}`
       );
       setError(null);
       recordStepAuditLog({
@@ -404,7 +441,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     // Subtract mode (-)
     if (existing && currentTotal !== null) {
       if (currentTotal <= 0) {
-        setError(`Total hitungan [${kodeStok}] sudah 0, tidak dapat dikurangi lagi.`);
+        setError(`Total hitungan ${kodeStok} sudah 0, tidak dapat dikurangi lagi.`);
         return;
       }
       const effectiveSub = Math.min(currentTotal, cleanAmount);
@@ -426,7 +463,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       });
 
       setLastActionBanner(
-        `-${effectiveSub.toLocaleString('id-ID')} ${item?.unit || 'PCS'} pada [${kodeStok}] ${item?.name || ''}${spot ? ` (${spot})` : ''} → Total: ${after.toLocaleString('id-ID')}`
+        `-${effectiveSub.toLocaleString('id-ID')} ${item?.unit || 'PCS'} pada ${kodeStok} — ${item?.name || ''}${spot ? ` (${spot})` : ''} · Total cek: ${after.toLocaleString('id-ID')}`
       );
       setError(null);
       recordStepAuditLog({
@@ -438,9 +475,9 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
         spot,
       });
     } else {
-      // First action is subtract: start from Fisik Awal so user can quickly deduct missing/broken items
+      // First action is subtract: start from Fisik Awal so user can deduct directly
       if (awal <= 0) {
-        setError(`Stok awal [${kodeStok}] adalah 0, tidak dapat dikurangi lagi.`);
+        setError(`Stok awal ${kodeStok} adalah 0, tidak dapat dikurangi lagi.`);
         return;
       }
       const effectiveSub = Math.min(awal, cleanAmount);
@@ -458,7 +495,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       }));
 
       setLastActionBanner(
-        `-${effectiveSub.toLocaleString('id-ID')} ${item?.unit || 'PCS'} dari stok awal [${kodeStok}] ${item?.name || ''}${spot ? ` (${spot})` : ''} → Total: ${after.toLocaleString('id-ID')}`
+        `-${effectiveSub.toLocaleString('id-ID')} ${item?.unit || 'PCS'} dari stok awal ${kodeStok} — ${item?.name || ''}${spot ? ` (${spot})` : ''} · Total cek: ${after.toLocaleString('id-ID')}`
       );
       setError(null);
       recordStepAuditLog({
@@ -476,7 +513,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     const raw = cardQtyInput[kodeStok] ?? '';
     const parsed = Math.round(Number(raw));
     if (!Number.isFinite(parsed) || parsed <= 0) {
-      setError('Masukkan angka minimal 1 terlebih dahulu.');
+      setError('Masukkan jumlah minimal 1 terlebih dahulu.');
       return;
     }
     applyStep(kodeStok, mode, parsed);
@@ -512,35 +549,67 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   const checkedCodes = useMemo(() => Object.keys(tallies), [tallies]);
 
   const locationItems = useMemo(() => {
+    if (!effectiveLocationId) return [];
     const inLoc = uniqueItems.filter((it) => {
-      const hasLedger = effectiveLocationId
-        ? ledgerByKey.has(`${it.kodeStok}__${effectiveLocationId}`)
-        : false;
+      const hasLedger = ledgerByKey.has(`${it.kodeStok}__${effectiveLocationId}`);
       return hasLedger || Boolean(tallies[it.kodeStok]);
     });
-    // Fallback to all master items if location has no ledgers yet so grid always displays items
     return inLoc.length > 0 ? inLoc : uniqueItems;
   }, [uniqueItems, effectiveLocationId, ledgerByKey, tallies]);
 
+  // Search works across ALL master items so searching any item immediately surfaces it,
+  // prioritizing exact Kode Stok matches and items already stocked at this location.
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const base =
-      scopeFilter === 'checked'
-        ? checkedCodes
-            .map((c) => itemByCode.get(c))
-            .filter((it): it is InventoryItem => Boolean(it))
-        : scopeFilter === 'all_master'
-          ? uniqueItems
-          : locationItems;
+    if (q) {
+      const pool =
+        scopeFilter === 'checked'
+          ? checkedCodes
+              .map((c) => itemByCode.get(c))
+              .filter((it): it is InventoryItem => Boolean(it))
+          : uniqueItems;
 
-    if (!q) return base;
-    return base.filter(
-      (it) =>
-        it.kodeStok.toLowerCase().includes(q) ||
-        it.name.toLowerCase().includes(q) ||
-        it.category.toLowerCase().includes(q)
-    );
-  }, [scopeFilter, checkedCodes, itemByCode, uniqueItems, locationItems, searchQuery]);
+      const matches = pool.filter(
+        (it) =>
+          it.kodeStok.toLowerCase().includes(q) ||
+          it.name.toLowerCase().includes(q) ||
+          it.category.toLowerCase().includes(q)
+      );
+
+      return matches.sort((a, b) => {
+        const aExact = a.kodeStok.toLowerCase() === q ? 0 : 1;
+        const bExact = b.kodeStok.toLowerCase() === q ? 0 : 1;
+        if (aExact !== bExact) return aExact - bExact;
+        const aPrefix = a.kodeStok.toLowerCase().startsWith(q) ? 0 : 1;
+        const bPrefix = b.kodeStok.toLowerCase().startsWith(q) ? 0 : 1;
+        if (aPrefix !== bPrefix) return aPrefix - bPrefix;
+        const aInLoc =
+          effectiveLocationId && ledgerByKey.has(`${a.kodeStok}__${effectiveLocationId}`) ? 0 : 1;
+        const bInLoc =
+          effectiveLocationId && ledgerByKey.has(`${b.kodeStok}__${effectiveLocationId}`) ? 0 : 1;
+        return aInLoc - bInLoc;
+      });
+    }
+
+    if (scopeFilter === 'checked') {
+      return checkedCodes
+        .map((c) => itemByCode.get(c))
+        .filter((it): it is InventoryItem => Boolean(it));
+    }
+    if (scopeFilter === 'all_master') {
+      return uniqueItems;
+    }
+    return locationItems;
+  }, [
+    scopeFilter,
+    checkedCodes,
+    itemByCode,
+    uniqueItems,
+    locationItems,
+    searchQuery,
+    effectiveLocationId,
+    ledgerByKey,
+  ]);
 
   // 15 items per page (3 x 5 photo grid)
   const totalPages = Math.max(1, Math.ceil(filteredItems.length / PAGE_SIZE));
@@ -566,6 +635,12 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     return pages;
   }, [safePage, totalPages]);
 
+  const goToPage = (nextPage: number) => {
+    const clamped = Math.max(1, Math.min(totalPages, nextPage));
+    setCurrentPage(clamped);
+    gridTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   const kpi = useMemo(() => {
     let totalSteps = 0;
     let totalCountedQty = 0;
@@ -588,6 +663,27 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       diffItems,
     };
   }, [checkedCodes, tallies]);
+
+  // Per-location item count & draft indicator for Step 1 Location Picker
+  const locationCardMeta = useMemo(() => {
+    const map = new Map<
+      string,
+      { itemCount: number; draftCount: number; hasSavedToday: boolean }
+    >();
+    for (const loc of allowedLocations) {
+      let itemCount = 0;
+      for (const it of uniqueItems) {
+        if (ledgerByKey.has(`${it.kodeStok}__${loc.id}`)) itemCount++;
+      }
+      const draft = loadDraft(loc.id, checkDate);
+      const draftCount = draft ? Object.keys(draft.tallies).length : 0;
+      const hasSavedToday = opnameSessions.some(
+        (s) => s.locationId === loc.id && s.checkDate === checkDate
+      );
+      map.set(loc.id, { itemCount, draftCount, hasSavedToday });
+    }
+    return map;
+  }, [allowedLocations, uniqueItems, ledgerByKey, checkDate, opnameSessions]);
 
   // Filtered Admin Opname Logs
   const filteredLogs = useMemo(() => {
@@ -618,6 +714,15 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     });
   }, [opnameLogs, logLocFilter, logActionFilter, logDateRange, logSearch]);
 
+  const handleSelectLocation = (locId: string) => {
+    setSelectedLocationId(locId);
+    setCompletedSummary(null);
+    setSearchQuery('');
+    setScopeFilter('location');
+    setCurrentPage(1);
+    setError(null);
+  };
+
   const handleResetDraft = () => {
     setTallies({});
     setSessionNotes('');
@@ -627,13 +732,26 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     clearDraft(effectiveLocationId, checkDate);
   };
 
-  const handleSaveOpname = async () => {
+  const handleOpenFinishModal = () => {
     if (!effectiveLocationId) {
       setError('Pilih lokasi pengecekan terlebih dahulu.');
       return;
     }
     if (checkedCodes.length === 0) {
-      setError('Belum ada barang yang dihitung. Tambahkan atau kurangi stok barang terlebih dahulu.');
+      setError('Belum ada barang yang dihitung. Tambah atau kurangi stok barang terlebih dahulu.');
+      return;
+    }
+    setError(null);
+    setShowFinishModal(true);
+  };
+
+  const handleConfirmFinishOpname = async () => {
+    if (!effectiveLocationId || !selectedLocation) {
+      setError('Pilih lokasi pengecekan terlebih dahulu.');
+      return;
+    }
+    if (checkedCodes.length === 0) {
+      setError('Belum ada barang yang dihitung.');
       return;
     }
 
@@ -650,6 +768,10 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
         };
       });
 
+      const changedCount = entries.filter((e) => e.fisikSesudah !== e.fisikAwal).length;
+      const totalCountedQty = entries.reduce((sum, e) => sum + e.fisikSesudah, 0);
+      const totalAwal = entries.reduce((sum, e) => sum + e.fisikAwal, 0);
+
       const res = await mutateOrQueue<{ checkedCount: number; changedCount: number }>({
         method: 'POST',
         endpoint: '/api/opname',
@@ -660,20 +782,37 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
           notes: sessionNotes.trim(),
           applyToLiveStock,
         },
-        label: `Simpan Opname ${selectedLocation?.code || ''} (${checkDate})`,
+        label: `Opname Selesai ${selectedLocation.code} (${checkDate})`,
       });
 
       clearDraft(effectiveLocationId, checkDate);
       setDraftRestored(false);
       setLastActionBanner(null);
+      setShowFinishModal(false);
+
+      setCompletedSummary({
+        locationName: selectedLocation.name,
+        locationCode: selectedLocation.code,
+        checkDate,
+        checkedCount: entries.length,
+        changedCount,
+        totalCountedQty,
+        netSelisih: totalCountedQty - totalAwal,
+        appliedToLiveStock: applyToLiveStock,
+        queuedOffline: Boolean(res.queuedOffline),
+        completedAt: new Date().toLocaleTimeString('id-ID', {
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+      });
 
       onOpnameSaved(
         res.queuedOffline
-          ? `Hasil opname (${entries.length} barang) disimpan ke antrean offline.`
-          : `Opname (${entries.length} barang) untuk ${selectedLocation?.name || 'lokasi'} tanggal ${checkDate} berhasil disimpan${applyToLiveStock ? ' & stok live diperbarui' : ''}.`
+          ? `Opname selesai (${entries.length} barang) disimpan ke antrean offline.`
+          : `Opname selesai (${entries.length} barang) untuk ${selectedLocation.name} tanggal ${checkDate}${applyToLiveStock ? ' · stok live diperbarui' : ''}.`
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal menyimpan hasil opname.');
+      setError(formatErrorMessage(err, 'Gagal menyelesaikan opname.'));
     } finally {
       setSaving(false);
     }
@@ -689,28 +828,28 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Top Mode Switcher (Admin Pusat sees Log Opname tab) + Header Bar */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
+      {/* Top Mode Switcher & Step Header */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-3">
             {isAdmin ? (
               <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
                 <button
                   type="button"
                   onClick={() => setSubView('grid')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     subView === 'grid'
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   <LayoutGrid className="w-3.5 h-3.5 text-blue-600" />
-                  Pengecekan Stok (Grid 3×5)
+                  Opname / Cek Stok
                 </button>
                 <button
                   type="button"
                   onClick={() => setSubView('logs')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     subView === 'logs'
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -724,91 +863,71 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
               <div className="flex items-center gap-2">
                 <ClipboardCheck className="w-4 h-4 text-blue-600" />
                 <h2 className="text-sm font-semibold text-slate-900">
-                  Opname / Pengecekan Stok Bertahap
+                  Opname / Cek Stok Lokasi
                 </h2>
+              </div>
+            )}
+
+            {subView === 'grid' && (
+              <div className="flex items-center gap-2 text-xs text-slate-500">
+                <span className={effectiveLocationId ? 'text-slate-500' : 'font-semibold text-slate-900'}>
+                  1. Pilih Lokasi
+                </span>
+                <span aria-hidden="true">/</span>
+                <span
+                  className={
+                    effectiveLocationId && !completedSummary
+                      ? 'font-semibold text-blue-700'
+                      : 'text-slate-500'
+                  }
+                >
+                  2. Cek &amp; Sesuaikan Stok (3×5)
+                </span>
+                <span aria-hidden="true">/</span>
+                <span className={completedSummary ? 'font-semibold text-emerald-700' : 'text-slate-500'}>
+                  3. Opname Selesai
+                </span>
               </div>
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {subView === 'grid' && effectiveLocationId && !completedSummary && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedLocationId('');
+                  setCompletedSummary(null);
+                  setSearchQuery('');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Ganti Lokasi
+              </button>
+            )}
             {onBackToInventory && (
               <button
                 type="button"
                 onClick={onBackToInventory}
-                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Daftar Inventory
               </button>
             )}
-            {subView === 'grid' && (
+            {subView === 'grid' && effectiveLocationId && !completedSummary && (
               <button
                 type="button"
                 disabled={saving || checkedCodes.length === 0}
-                onClick={() => void handleSaveOpname()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap"
+                onClick={handleOpenFinishModal}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Save className="w-4 h-4" />
-                {saving
-                  ? 'Menyimpan...'
-                  : `Simpan Hasil Opname (${checkedCodes.length} Barang)`}
+                <CheckCircle2 className="w-4 h-4" />
+                Selesaikan Opname ({checkedCodes.length} Barang)
               </button>
             )}
           </div>
         </div>
-
-        {subView === 'grid' && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[260px_240px_1fr] gap-3 pt-3 border-t border-slate-100 items-end">
-            <div>
-              <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 mb-1.5">
-                <MapPin className="w-3.5 h-3.5 text-blue-600" />
-                Lokasi Pengecekan
-              </label>
-              <select
-                value={effectiveLocationId}
-                onChange={(e) => setSelectedLocationId(e.target.value)}
-                disabled={allowedLocations.length <= 1}
-                className="w-full px-3 py-2 text-sm font-medium bg-white border border-slate-200 rounded-lg text-slate-900 disabled:bg-slate-50"
-              >
-                {allowedLocations.map((loc) => (
-                  <option key={loc.id} value={loc.id}>
-                    {loc.code} — {loc.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 mb-1.5">
-                <Calendar className="w-3.5 h-3.5 text-blue-600" />
-                Tanggal Opname
-              </label>
-              <DateRangePicker
-                value={{ start: checkDate, end: checkDate }}
-                onChange={(next) => {
-                  const chosen = next.end || next.start;
-                  if (chosen) setCheckDate(chosen);
-                }}
-                highlightedDates={locationSessionDates}
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Cari Barang di Grid
-              </label>
-              <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Ketik Kode Stok atau Nama Barang..."
-                  className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:outline-none focus:border-blue-600"
-                />
-              </div>
-            </div>
-          </div>
-        )}
       </div>
 
       {/* =================================================================== */}
@@ -852,7 +971,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                 <option value="all">Semua Aksi</option>
                 <option value="add">Tambah (+)</option>
                 <option value="subtract">Kurangi (-)</option>
-                <option value="save_opname">Simpan Opname</option>
+                <option value="save_opname">Opname Selesai</option>
               </select>
 
               <DateRangePicker
@@ -873,7 +992,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                   Belum ada catatan log opname yang sesuai filter.
                 </p>
                 <p className="text-xs text-slate-500">
-                  Setiap aksi tambah (+), kurangi (-), dan simpan opname oleh petugas otomatis
+                  Setiap aksi tambah (+), kurangi (-), dan penyelesaian opname oleh petugas otomatis
                   tercatat di sini.
                 </p>
               </div>
@@ -963,35 +1082,318 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             )}
           </div>
         </div>
+      ) : !effectiveLocationId ? (
+        /* =================================================================== */
+        /* STEP 1: PILIH LOKASI TERLEBIH DAHULU                                */
+        /* =================================================================== */
+        <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-6">
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-5 border-b border-slate-100">
+            <div className="space-y-1 max-w-xl">
+              <h2
+                className="text-xl font-bold text-slate-900 tracking-tight"
+                style={{ textWrap: 'balance' }}
+              >
+                Pilih Lokasi untuk Mulai Opname / Cek Stok
+              </h2>
+              <p className="text-sm text-slate-600 leading-relaxed">
+                Tentukan lokasi cabang dan tanggal pengecekan terlebih dahulu. Setelah lokasi
+                dipilih, Anda dapat mencari barang, melihat katalog 3×5 per halaman, menambah atau
+                mengurangi stok jika salah input, lalu menandai opname selesai.
+              </p>
+            </div>
+
+            <div className="w-full md:w-64 shrink-0">
+              <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 mb-1.5">
+                <Calendar className="w-3.5 h-3.5 text-blue-600" />
+                Tanggal Opname
+              </label>
+              <DateRangePicker
+                value={{ start: checkDate, end: checkDate }}
+                onChange={(next) => {
+                  const chosen = next.end || next.start;
+                  if (chosen) setCheckDate(chosen);
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {allowedLocations.map((loc) => {
+              const meta = locationCardMeta.get(loc.id);
+              return (
+                <button
+                  key={loc.id}
+                  type="button"
+                  onClick={() => handleSelectLocation(loc.id)}
+                  className="group text-left bg-white border border-slate-200 hover:border-blue-500 rounded-xl p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-xs font-semibold text-blue-700">
+                        {loc.code}
+                      </span>
+                      <Building2 className="w-4 h-4 text-slate-400 group-hover:text-blue-600 transition-colors" />
+                    </div>
+                    <h3 className="text-base font-semibold text-slate-900 leading-snug">
+                      {loc.name}
+                    </h3>
+                    {(loc.city || loc.address) && (
+                      <p className="text-xs text-slate-500 line-clamp-2">
+                        {[loc.address, loc.city].filter(Boolean).join(' · ')}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-3 text-xs">
+                    <div className="text-slate-600">
+                      <span className="font-mono tabular-nums font-semibold text-slate-900">
+                        {meta?.itemCount ?? 0}
+                      </span>{' '}
+                      barang
+                      {meta && meta.draftCount > 0 && (
+                        <>
+                          <span className="mx-1.5 text-slate-300">·</span>
+                          <span className="font-medium text-amber-700">
+                            Draf {meta.draftCount} item
+                          </span>
+                        </>
+                      )}
+                      {meta && meta.draftCount === 0 && meta.hasSavedToday && (
+                        <>
+                          <span className="mx-1.5 text-slate-300">·</span>
+                          <span className="font-medium text-emerald-700">Sudah opname</span>
+                        </>
+                      )}
+                    </div>
+                    <span className="inline-flex items-center gap-1 font-semibold text-blue-700 group-hover:translate-x-0.5 transition-transform whitespace-nowrap shrink-0">
+                      Pilih Lokasi
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : completedSummary ? (
+        /* =================================================================== */
+        /* STEP 3: OPNAME SELESAI (COMPLETION CONFIRMATION VIEW)               */
+        /* =================================================================== */
+        <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-5 border-b border-slate-100">
+            <div className="flex items-start gap-3.5">
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center shrink-0">
+                <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+              </div>
+              <div>
+                <h2 className="text-xl font-bold text-slate-900 tracking-tight">
+                  Opname Selesai Disimpan
+                </h2>
+                <p className="mt-1 text-sm text-slate-600">
+                  {completedSummary.locationCode} — {completedSummary.locationName} · Tanggal{' '}
+                  <span className="font-mono font-semibold text-slate-900">
+                    {completedSummary.checkDate}
+                  </span>{' '}
+                  · Pukul {completedSummary.completedAt}
+                </p>
+                <p className="mt-1 text-xs text-slate-500">
+                  {completedSummary.queuedOffline
+                    ? 'Tersimpan di antrean offline dan akan otomatis disinkronkan saat online.'
+                    : completedSummary.appliedToLiveStock
+                      ? 'Stok live pada lokasi ini telah diperbarui sesuai hasil opname dan tercatat di Laporan Mutasi.'
+                      : 'Disimpan sebagai catatan sesi opname tanpa mengubah stok live.'}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 bg-slate-50 border border-slate-200 rounded-xl divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
+            <div className="p-4">
+              <div className="text-xs text-slate-500">Barang Selesai Dicek</div>
+              <div className="mt-1 text-2xl font-mono tabular-nums font-bold text-slate-900">
+                {completedSummary.checkedCount}
+              </div>
+            </div>
+            <div className="p-4">
+              <div className="text-xs text-slate-500">Total Fisik Terhitung</div>
+              <div className="mt-1 text-2xl font-mono tabular-nums font-bold text-blue-700">
+                {completedSummary.totalCountedQty.toLocaleString('id-ID')}
+              </div>
+            </div>
+            <div className="p-4">
+              <div className="text-xs text-slate-500">Item dengan Selisih</div>
+              <div className="mt-1 text-2xl font-mono tabular-nums font-bold text-slate-900">
+                {completedSummary.changedCount}
+              </div>
+            </div>
+            <div className="p-4">
+              <div className="text-xs text-slate-500">Selisih Bersih</div>
+              <div
+                className={`mt-1 text-2xl font-mono tabular-nums font-bold ${
+                  completedSummary.netSelisih < 0
+                    ? 'text-red-700'
+                    : completedSummary.netSelisih > 0
+                      ? 'text-emerald-700'
+                      : 'text-slate-900'
+                }`}
+              >
+                {completedSummary.netSelisih > 0
+                  ? `+${completedSummary.netSelisih.toLocaleString('id-ID')}`
+                  : completedSummary.netSelisih.toLocaleString('id-ID')}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 pt-2">
+            {onBackToInventory && (
+              <button
+                type="button"
+                onClick={onBackToInventory}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Lihat Daftar Inventory
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setCompletedSummary(null);
+                setSelectedLocationId('');
+                setSearchQuery('');
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <MapPin className="w-4 h-4" />
+              Opname Lokasi Lain
+            </button>
+            <button
+              type="button"
+              onClick={() => setCompletedSummary(null)}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Lanjutkan / Edit Opname Lokasi Ini
+            </button>
+          </div>
+        </div>
       ) : (
         /* =================================================================== */
-        /* 3 x 5 VISUAL PHOTO GRID COUNTING VIEW (15 ITEMS PER PAGE)           */
+        /* STEP 2: 3 x 5 VISUAL PHOTO GRID COUNTING VIEW (15 ITEMS PER PAGE)   */
         /* =================================================================== */
         <>
+          {/* Active Location, Date & Prominent Search Bar */}
+          <div
+            ref={gridTopRef}
+            className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4"
+          >
+            <div className="grid grid-cols-1 md:grid-cols-[260px_230px_1fr] gap-3 items-end">
+              <div>
+                <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 mb-1.5">
+                  <MapPin className="w-3.5 h-3.5 text-blue-600" />
+                  Lokasi Aktif
+                </label>
+                <select
+                  value={effectiveLocationId}
+                  onChange={(e) => handleSelectLocation(e.target.value)}
+                  disabled={allowedLocations.length <= 1}
+                  className="w-full px-3 py-2 text-sm font-medium bg-white border border-slate-200 rounded-lg text-slate-900 disabled:bg-slate-50"
+                >
+                  {allowedLocations.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.code} — {loc.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 mb-1.5">
+                  <Calendar className="w-3.5 h-3.5 text-blue-600" />
+                  Tanggal Opname
+                </label>
+                <DateRangePicker
+                  value={{ start: checkDate, end: checkDate }}
+                  onChange={(next) => {
+                    const chosen = next.end || next.start;
+                    if (chosen) setCheckDate(chosen);
+                  }}
+                  highlightedDates={locationSessionDates}
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Cari Barang (Kode Stok, Nama, atau Kategori)
+                </label>
+                <div className="relative flex items-center">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Ketik Kode Stok atau Nama Barang untuk langsung muncul..."
+                    className="w-full pl-9 pr-9 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:outline-none focus:border-blue-600"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      aria-label="Hapus pencarian"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {searchQuery.trim() && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 text-xs text-slate-600">
+                <span>
+                  Hasil pencarian untuk{' '}
+                  <strong className="text-slate-900">&ldquo;{searchQuery.trim()}&rdquo;</strong>:{' '}
+                  <span className="font-mono font-semibold text-blue-700">
+                    {filteredItems.length}
+                  </span>{' '}
+                  barang ditemukan di seluruh katalog
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="font-semibold text-blue-700 hover:text-blue-800 underline underline-offset-2 cursor-pointer"
+                >
+                  Kembali ke Daftar 3×5 Default
+                </button>
+              </div>
+            )}
+          </div>
+
           {/* 4-Column Flat KPI Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-xl divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
             <div className="p-4">
-              <div className="text-xs font-medium text-slate-500">Barang Sedang Dicek</div>
+              <div className="text-xs font-medium text-slate-500">Barang Sudah Dicek</div>
               <div className="mt-1 text-2xl font-mono tabular-nums font-bold text-slate-900">
                 {kpi.checkedItems}
               </div>
               <div className="mt-0.5 text-[11px] text-slate-500">
-                {draftRestored ? 'Draf otomatis dipulihkan' : `Dari ${locationItems.length} item`}
+                {draftRestored ? 'Draf otomatis dipulihkan' : `Dari ${locationItems.length} item lokasi`}
               </div>
             </div>
             <div className="p-4">
-              <div className="text-xs font-medium text-slate-500">Total Langkah (+/-)</div>
+              <div className="text-xs font-medium text-slate-500">Total Input (+/-)</div>
               <div className="mt-1 text-2xl font-mono tabular-nums font-bold text-slate-900">
                 {kpi.totalSteps}
               </div>
-              <div className="mt-0.5 text-[11px] text-slate-500">Input tambah &amp; kurangi</div>
+              <div className="mt-0.5 text-[11px] text-slate-500">Langkah tambah &amp; koreksi</div>
             </div>
             <div className="p-4">
               <div className="text-xs font-medium text-slate-500">Total Fisik Terhitung</div>
               <div className="mt-1 text-2xl font-mono tabular-nums font-bold text-blue-700">
                 {kpi.totalCountedQty.toLocaleString('id-ID')}
               </div>
-              <div className="mt-0.5 text-[11px] text-slate-500">Akumulasi seluruh titik cek</div>
+              <div className="mt-0.5 text-[11px] text-slate-500">
+                {selectedLocation?.code} · {checkDate}
+              </div>
             </div>
             <div className="p-4">
               <div className="text-xs font-medium text-slate-500">Selisih vs Fisik Awal</div>
@@ -1024,7 +1426,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
               <button
                 type="button"
                 onClick={() => setError(null)}
-                className="text-red-700 hover:text-red-900"
+                className="text-red-700 hover:text-red-900 cursor-pointer"
                 aria-label="Tutup error"
               >
                 <X className="w-3.5 h-3.5" />
@@ -1034,14 +1436,14 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
           {lastActionBanner && (
             <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 flex items-center justify-between gap-3 text-xs font-medium text-emerald-900">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 min-w-0">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>{lastActionBanner}</span>
+                <span className="truncate">{lastActionBanner}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setLastActionBanner(null)}
-                className="text-emerald-700 hover:text-emerald-900"
+                className="text-emerald-700 hover:text-emerald-900 shrink-0 cursor-pointer"
                 aria-label="Tutup info"
               >
                 <X className="w-3.5 h-3.5" />
@@ -1049,13 +1451,13 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             </div>
           )}
 
-          {/* Scope Tabs + Page Info */}
+          {/* Scope Tabs + Top Quick Prev/Next Controls */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg self-start">
               <button
                 type="button"
                 onClick={() => setScopeFilter('location')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   scopeFilter === 'location'
                     ? 'bg-slate-900 text-white'
                     : 'text-slate-600 hover:text-slate-900'
@@ -1066,7 +1468,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
               <button
                 type="button"
                 onClick={() => setScopeFilter('all_master')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   scopeFilter === 'all_master'
                     ? 'bg-slate-900 text-white'
                     : 'text-slate-600 hover:text-slate-900'
@@ -1077,7 +1479,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
               <button
                 type="button"
                 onClick={() => setScopeFilter('checked')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   scopeFilter === 'checked'
                     ? 'bg-blue-600 text-white'
                     : 'text-slate-600 hover:text-slate-900'
@@ -1088,25 +1490,61 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             </div>
 
             {filteredItems.length > 0 && (
-              <div className="text-xs text-slate-600">
-                Halaman{' '}
-                <span className="font-mono font-semibold text-slate-900">{safePage}</span> /{' '}
-                <span className="font-mono font-semibold text-slate-900">{totalPages}</span> ·{' '}
-                Grid 3×5 ({paginatedItems.length} barang tampil)
+              <div className="flex items-center gap-3 text-xs text-slate-600">
+                <span>
+                  Halaman{' '}
+                  <span className="font-mono font-semibold text-slate-900">{safePage}</span> /{' '}
+                  <span className="font-mono font-semibold text-slate-900">{totalPages}</span> ·
+                  Grid 3×5 ({paginatedItems.length} barang)
+                </span>
+                {totalPages > 1 && (
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={safePage <= 1}
+                      onClick={() => goToPage(safePage - 1)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      Sebelumnya
+                    </button>
+                    <button
+                      type="button"
+                      disabled={safePage >= totalPages}
+                      onClick={() => goToPage(safePage + 1)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                    >
+                      Berikutnya
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
 
           {/* 3 x 5 Visual Photo Grid (15 Items Per Page) */}
           {paginatedItems.length === 0 ? (
-            <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-1.5">
+            <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-2">
               <p className="text-sm font-medium text-slate-900">
-                Tidak ada barang yang ditampilkan untuk filter ini.
+                {searchQuery.trim()
+                  ? `Barang "${searchQuery.trim()}" tidak ditemukan.`
+                  : 'Tidak ada barang yang ditampilkan untuk filter ini.'}
               </p>
               <p className="text-xs text-slate-500">
-                Ubah kata kunci pencarian atau pilih tab &ldquo;Semua Master&rdquo; untuk menampilkan
-                semua barang.
+                {searchQuery.trim()
+                  ? 'Periksa kembali Kode Stok atau nama barang yang dicari.'
+                  : 'Tambahkan barang baru di Master Barang atau pilih tab "Semua Master".'}
               </p>
+              {searchQuery.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="mt-2 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+                >
+                  Tampilkan Semua 3×5
+                </button>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1123,10 +1561,10 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                   <article
                     key={item.kodeStok}
                     className={`bg-white border rounded-xl overflow-hidden flex flex-col transition-colors ${
-                      tally ? 'border-blue-300 ring-1 ring-blue-100' : 'border-slate-200'
+                      tally ? 'border-blue-400' : 'border-slate-200'
                     }`}
                   >
-                    {/* Top Photo */}
+                    {/* Top Product Photo with Clean Scrim Metadata */}
                     <div className="relative aspect-[4/3] bg-slate-100 border-b border-slate-100 overflow-hidden">
                       <ItemPhoto
                         photoUrl={item.photoUrl}
@@ -1134,14 +1572,16 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                         sku={item.kodeStok}
                         className="w-full h-full"
                       />
-                      <div className="absolute top-2.5 left-2.5 bg-slate-900/80 text-white font-mono text-[11px] font-semibold px-2 py-0.5 rounded-md backdrop-blur-xs">
-                        {item.kodeStok}
+                      <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/75 via-slate-950/25 to-transparent px-3 pt-6 pb-2 flex items-end justify-between gap-2">
+                        <span className="font-mono text-xs font-semibold text-white tracking-tight">
+                          {item.kodeStok}
+                        </span>
+                        {tally && (
+                          <span className="text-[11px] font-semibold text-blue-200 whitespace-nowrap">
+                            Dicek {tally.steps.length}×
+                          </span>
+                        )}
                       </div>
-                      {tally && (
-                        <div className="absolute top-2.5 right-2.5 bg-blue-600 text-white text-[11px] font-semibold px-2 py-0.5 rounded-md">
-                          Dicek ({tally.steps.length}×)
-                        </div>
-                      )}
                     </div>
 
                     {/* Card Body */}
@@ -1153,27 +1593,29 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                         >
                           {item.name}
                         </h3>
-                        <div className="text-[11px] text-slate-500 mt-0.5">
-                          {item.category} · {item.unit}
+                        <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5">
+                          <span className="truncate">{item.category}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="shrink-0">{item.unit}</span>
                         </div>
                       </div>
 
                       {/* Before / After / Diff Strip */}
                       <div className="grid grid-cols-3 bg-slate-50 border border-slate-200/80 rounded-lg divide-x divide-slate-200/80 text-center py-2">
                         <div className="px-1.5">
-                          <div className="text-[10px] text-slate-500">Fisik Awal</div>
+                          <div className="text-[11px] text-slate-500">Stok Awal</div>
                           <div className="font-mono tabular-nums text-sm font-semibold text-slate-800">
                             {fisikAwal.toLocaleString('id-ID')}
                           </div>
                         </div>
                         <div className="px-1.5">
-                          <div className="text-[10px] text-blue-700 font-medium">Hasil Cek</div>
+                          <div className="text-[11px] text-blue-700 font-medium">Hasil Cek</div>
                           <div className="font-mono tabular-nums text-sm font-bold text-blue-700">
                             {totalCek !== null ? totalCek.toLocaleString('id-ID') : '—'}
                           </div>
                         </div>
                         <div className="px-1.5">
-                          <div className="text-[10px] text-slate-500">Selisih</div>
+                          <div className="text-[11px] text-slate-500">Selisih</div>
                           <div
                             className={`font-mono tabular-nums text-sm font-semibold ${
                               selisih === null
@@ -1199,28 +1641,28 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                         <button
                           type="button"
                           onClick={() => applyStep(item.kodeStok, 'subtract', 5)}
-                          className="py-1.5 text-xs font-mono font-semibold text-red-700 bg-red-50/70 border border-red-200 hover:bg-red-100 rounded-md transition-colors"
+                          className="py-2 text-xs font-mono font-semibold text-red-700 bg-red-50/70 border border-red-200 hover:bg-red-100 rounded-md transition-colors cursor-pointer"
                         >
                           -5
                         </button>
                         <button
                           type="button"
                           onClick={() => applyStep(item.kodeStok, 'subtract', 1)}
-                          className="py-1.5 text-xs font-mono font-semibold text-red-700 bg-red-50/70 border border-red-200 hover:bg-red-100 rounded-md transition-colors"
+                          className="py-2 text-xs font-mono font-semibold text-red-700 bg-red-50/70 border border-red-200 hover:bg-red-100 rounded-md transition-colors cursor-pointer"
                         >
                           -1
                         </button>
                         <button
                           type="button"
                           onClick={() => applyStep(item.kodeStok, 'add', 1)}
-                          className="py-1.5 text-xs font-mono font-semibold text-blue-700 bg-blue-50/70 border border-blue-200 hover:bg-blue-100 rounded-md transition-colors"
+                          className="py-2 text-xs font-mono font-semibold text-blue-700 bg-blue-50/70 border border-blue-200 hover:bg-blue-100 rounded-md transition-colors cursor-pointer"
                         >
                           +1
                         </button>
                         <button
                           type="button"
                           onClick={() => applyStep(item.kodeStok, 'add', 5)}
-                          className="py-1.5 text-xs font-mono font-semibold text-blue-700 bg-blue-50/70 border border-blue-200 hover:bg-blue-100 rounded-md transition-colors"
+                          className="py-2 text-xs font-mono font-semibold text-blue-700 bg-blue-50/70 border border-blue-200 hover:bg-blue-100 rounded-md transition-colors cursor-pointer"
                         >
                           +5
                         </button>
@@ -1246,13 +1688,13 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                             }
                           }}
                           placeholder="Jumlah..."
-                          className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
+                          className="flex-1 min-w-0 px-2.5 py-2 text-xs font-mono tabular-nums border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
                         />
                         <button
                           type="button"
                           onClick={() => handleCardCustomApply(item.kodeStok, 'subtract')}
                           title="Kurangi stok pengecekan"
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-md transition-colors shrink-0"
+                          className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-md transition-colors shrink-0 cursor-pointer"
                         >
                           <Minus className="w-3.5 h-3.5" />
                           Kurang
@@ -1261,7 +1703,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                           type="button"
                           onClick={() => handleCardCustomApply(item.kodeStok, 'add')}
                           title="Tambah stok pengecekan"
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md transition-colors shrink-0"
+                          className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md transition-colors shrink-0 cursor-pointer"
                         >
                           <Plus className="w-3.5 h-3.5" />
                           Tambah
@@ -1269,13 +1711,13 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                       </div>
 
                       {/* Optional Spot Note Toggle + Clear Item Tally */}
-                      <div className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-100">
+                      <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-100">
                         <button
                           type="button"
                           onClick={() =>
                             setExpandedSpotCard(isSpotExpanded ? null : item.kodeStok)
                           }
-                          className="text-slate-500 hover:text-blue-700 font-medium"
+                          className="text-slate-500 hover:text-blue-700 font-medium cursor-pointer"
                         >
                           {isSpotExpanded
                             ? 'Tutup catatan titik'
@@ -1287,7 +1729,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                           <button
                             type="button"
                             onClick={() => clearItemTally(item.kodeStok)}
-                            className="inline-flex items-center gap-1 text-slate-400 hover:text-red-600"
+                            className="inline-flex items-center gap-1 text-slate-400 hover:text-red-600 cursor-pointer"
                             title="Reset hitungan barang ini"
                           >
                             <Trash2 className="w-3 h-3" />
@@ -1312,18 +1754,20 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                         />
                       )}
 
-                      {/* Compact Breakdown Trail Chips */}
+                      {/* Compact Breakdown Trail (click X to undo wrong input step) */}
                       {tally && tally.steps.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-1 pt-1">
+                        <div className="pt-1 border-t border-slate-100 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-600">
                           {tally.steps.map((step, sIdx) => (
                             <span
                               key={step.id}
-                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] bg-slate-100 border border-slate-200 rounded text-slate-700"
+                              className="inline-flex items-center gap-0.5 font-mono tabular-nums"
                             >
                               <span
-                                className={`font-mono font-semibold ${
-                                  step.delta < 0 ? 'text-red-700' : 'text-blue-700'
-                                }`}
+                                className={
+                                  step.delta < 0
+                                    ? 'font-semibold text-red-700'
+                                    : 'font-semibold text-blue-700'
+                                }
                               >
                                 {sIdx === 0
                                   ? step.delta
@@ -1333,7 +1777,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                               </span>
                               {step.spot && (
                                 <span
-                                  className="text-slate-500 max-w-[65px] truncate"
+                                  className="font-sans text-slate-500 max-w-[70px] truncate"
                                   title={step.spot}
                                 >
                                   ({step.spot})
@@ -1342,12 +1786,17 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                               <button
                                 type="button"
                                 onClick={() => removeTallyStep(item.kodeStok, step.id)}
-                                className="text-slate-400 hover:text-red-600 ml-0.5"
-                                title="Hapus langkah ini"
+                                className="text-slate-400 hover:text-red-600 cursor-pointer"
+                                title="Hapus langkah ini jika salah input"
                                 aria-label="Hapus langkah"
                               >
-                                <X className="w-2.5 h-2.5" />
+                                <X className="w-3 h-3" />
                               </button>
+                              {sIdx < tally.steps.length - 1 && (
+                                <span className="text-slate-300 ml-0.5" aria-hidden="true">
+                                  ·
+                                </span>
+                              )}
                             </span>
                           ))}
                         </div>
@@ -1371,16 +1820,16 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                 <span className="font-mono font-semibold text-slate-900">
                   {filteredItems.length}
                 </span>{' '}
-                barang (15 foto per halaman · 3×5)
+                barang · 15 foto per halaman (3×5)
               </div>
 
               {totalPages > 1 && (
-                <div className="flex items-center gap-1 self-start sm:self-auto">
+                <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-auto">
                   <button
                     type="button"
                     disabled={safePage <= 1}
-                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                    onClick={() => goToPage(safePage - 1)}
+                    className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <ChevronLeft className="w-3.5 h-3.5" />
                     Sebelumnya
@@ -1398,8 +1847,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                       <button
                         key={entry}
                         type="button"
-                        onClick={() => setCurrentPage(entry)}
-                        className={`min-w-[32px] h-8 px-2 text-xs font-mono font-medium rounded-lg border transition-colors ${
+                        onClick={() => goToPage(entry)}
+                        className={`min-w-[34px] h-8 px-2 text-xs font-mono font-medium rounded-lg border transition-colors cursor-pointer ${
                           entry === safePage
                             ? 'bg-blue-600 border-blue-600 text-white'
                             : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -1413,8 +1862,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                   <button
                     type="button"
                     disabled={safePage >= totalPages}
-                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                    onClick={() => goToPage(safePage + 1)}
+                    className="inline-flex items-center gap-1 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
                   >
                     Berikutnya
                     <ChevronRight className="w-3.5 h-3.5" />
@@ -1424,7 +1873,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             </div>
           )}
 
-          {/* Bottom Save & Session Options Bar */}
+          {/* Bottom Finish Opname Bar */}
           <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1">
               <input
@@ -1454,14 +1903,14 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                     <button
                       type="button"
                       onClick={handleResetDraft}
-                      className="px-2 py-0.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded"
+                      className="px-2 py-0.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
                     >
                       Ya
                     </button>
                     <button
                       type="button"
                       onClick={() => setConfirmReset(false)}
-                      className="px-2 py-0.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded"
+                      className="px-2 py-0.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded cursor-pointer"
                     >
                       Batal
                     </button>
@@ -1470,7 +1919,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setConfirmReset(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                     Reset Draf
@@ -1480,17 +1929,192 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
               <button
                 type="button"
                 disabled={saving || checkedCodes.length === 0}
-                onClick={() => void handleSaveOpname()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap"
+                onClick={handleOpenFinishModal}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Save className="w-4 h-4" />
-                {saving
-                  ? 'Menyimpan...'
-                  : `Simpan Hasil Opname (${checkedCodes.length} Barang)`}
+                <CheckCircle2 className="w-4 h-4" />
+                Selesaikan Opname ({checkedCodes.length} Barang)
               </button>
             </div>
           </div>
         </>
+      )}
+
+      {/* =================================================================== */}
+      {/* FINISH OPNAME REVIEW & CONFIRMATION MODAL                           */}
+      {/* =================================================================== */}
+      {showFinishModal && selectedLocation && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-2xl overflow-hidden flex flex-col max-h-[88vh]">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Konfirmasi Opname Selesai
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {selectedLocation.code} — {selectedLocation.name} · Tanggal {checkDate}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowFinishModal(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+                aria-label="Tutup konfirmasi"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-4">
+              <div className="grid grid-cols-3 bg-slate-50 border border-slate-200 rounded-xl divide-x divide-slate-200 text-center py-3">
+                <div className="px-2">
+                  <div className="text-[11px] text-slate-500">Total Barang</div>
+                  <div className="font-mono tabular-nums text-lg font-bold text-slate-900">
+                    {kpi.checkedItems}
+                  </div>
+                </div>
+                <div className="px-2">
+                  <div className="text-[11px] text-slate-500">Total Fisik</div>
+                  <div className="font-mono tabular-nums text-lg font-bold text-blue-700">
+                    {kpi.totalCountedQty.toLocaleString('id-ID')}
+                  </div>
+                </div>
+                <div className="px-2">
+                  <div className="text-[11px] text-slate-500">Selisih Bersih</div>
+                  <div
+                    className={`font-mono tabular-nums text-lg font-bold ${
+                      kpi.netSelisih < 0
+                        ? 'text-red-700'
+                        : kpi.netSelisih > 0
+                          ? 'text-emerald-700'
+                          : 'text-slate-900'
+                    }`}
+                  >
+                    {kpi.netSelisih > 0
+                      ? `+${kpi.netSelisih.toLocaleString('id-ID')}`
+                      : kpi.netSelisih.toLocaleString('id-ID')}
+                  </div>
+                </div>
+              </div>
+
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="max-h-60 overflow-y-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                      <tr>
+                        <th className="py-2.5 px-3 font-semibold">Kode &amp; Nama Barang</th>
+                        <th className="py-2.5 px-3 text-right font-semibold whitespace-nowrap">
+                          Awal
+                        </th>
+                        <th className="py-2.5 px-3 text-right font-semibold whitespace-nowrap">
+                          Hasil Cek
+                        </th>
+                        <th className="py-2.5 px-3 text-right font-semibold whitespace-nowrap">
+                          Selisih
+                        </th>
+                        <th className="py-2.5 px-2 text-right font-semibold"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {checkedCodes.map((code) => {
+                        const t = tallies[code];
+                        const it = itemByCode.get(code);
+                        if (!t) return null;
+                        const total = sumSteps(t.steps);
+                        const diff = total - t.fisikAwal;
+                        return (
+                          <tr key={code}>
+                            <td className="py-2 px-3">
+                              <div className="font-mono font-semibold text-blue-700">{code}</div>
+                              <div className="text-slate-800 truncate max-w-[260px]">
+                                {it?.name || code}
+                              </div>
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-600">
+                              {t.fisikAwal.toLocaleString('id-ID')}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-slate-900">
+                              {total.toLocaleString('id-ID')}
+                            </td>
+                            <td
+                              className={`py-2 px-3 text-right font-mono tabular-nums font-semibold ${
+                                diff < 0
+                                  ? 'text-red-700'
+                                  : diff > 0
+                                    ? 'text-emerald-700'
+                                    : 'text-slate-500'
+                              }`}
+                            >
+                              {diff > 0
+                                ? `+${diff.toLocaleString('id-ID')}`
+                                : diff.toLocaleString('id-ID')}
+                            </td>
+                            <td className="py-2 px-2 text-right">
+                              <button
+                                type="button"
+                                onClick={() => clearItemTally(code)}
+                                className="text-slate-400 hover:text-red-600 p-1 cursor-pointer"
+                                title="Hapus dari daftar opname"
+                                aria-label={`Hapus ${code}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Catatan Opname (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={sessionNotes}
+                    onChange={(e) => setSessionNotes(e.target.value)}
+                    maxLength={SCHEMA_LIMITS.notesMax}
+                    placeholder="Misal: Opname akhir bulan selesai diperiksa..."
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                  />
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={applyToLiveStock}
+                    onChange={(e) => setApplyToLiveStock(e.target.checked)}
+                    className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                  />
+                  Perbarui stok live di {selectedLocation.name} sesuai hasil opname ini
+                </label>
+              </div>
+            </div>
+
+            <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setShowFinishModal(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+              >
+                Kembali Cek Barang
+              </button>
+              <button
+                type="button"
+                disabled={saving || checkedCodes.length === 0}
+                onClick={() => void handleConfirmFinishOpname()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                {saving ? 'Menyimpan...' : 'Tandai Opname Selesai'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
