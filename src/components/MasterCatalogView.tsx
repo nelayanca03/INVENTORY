@@ -7,6 +7,7 @@ import {
   Database,
   Edit3,
   Filter,
+  Image,
   ImageOff,
   LayoutGrid,
   Loader2,
@@ -24,6 +25,7 @@ import {
   type StockLedger,
   type UserProfile,
 } from '../types';
+import { getDefaultCatalogPhotoUrl } from '../lib/catalogPhotos';
 import { uploadSharedPhoto } from '../lib/photoCache';
 import { ItemPhoto } from './ItemPhoto';
 
@@ -69,7 +71,7 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [inStockOnly, setInStockOnly] = useState(false);
-  const [missingPhotoOnly, setMissingPhotoOnly] = useState(false);
+  const [photoFilter, setPhotoFilter] = useState<'all' | 'missing' | 'has_photo'>('all');
   const [viewMode, setViewMode] = useState<'table' | 'gallery'>('table');
   const [currentPage, setCurrentPage] = useState(1);
 
@@ -105,10 +107,12 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
         perLocation[loc.id] = qty;
         totalStock += qty;
       }
+      const hasPhoto = Boolean(item.photoUrl?.trim() || getDefaultCatalogPhotoUrl(item.kodeStok));
       return {
         item,
         perLocation,
         totalStock,
+        hasPhoto,
       };
     });
   }, [uniqueItems, activeLocations, ledgerByKey]);
@@ -120,7 +124,7 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
     for (const r of rows) {
       totalUnits += r.totalStock;
       if (r.totalStock > 0) itemsInStock++;
-      if (r.item.photoUrl) itemsWithPhoto++;
+      if (r.hasPhoto) itemsWithPhoto++;
     }
     return {
       totalUnits,
@@ -135,7 +139,8 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
     return rows.filter((r) => {
       if (categoryFilter !== 'all' && r.item.category !== categoryFilter) return false;
       if (inStockOnly && r.totalStock <= 0) return false;
-      if (missingPhotoOnly && Boolean(r.item.photoUrl)) return false;
+      if (photoFilter === 'missing' && r.hasPhoto) return false;
+      if (photoFilter === 'has_photo' && !r.hasPhoto) return false;
       if (q) {
         const hit =
           r.item.kodeStok.toLowerCase().includes(q) ||
@@ -145,11 +150,11 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
       }
       return true;
     });
-  }, [rows, categoryFilter, inStockOnly, missingPhotoOnly, search]);
+  }, [rows, categoryFilter, inStockOnly, photoFilter, search]);
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [search, categoryFilter, inStockOnly, missingPhotoOnly, viewMode]);
+  }, [search, categoryFilter, inStockOnly, photoFilter, viewMode]);
 
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
   const safePage = Math.min(currentPage, totalPages);
@@ -308,16 +313,41 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
             {rows.length - stats.itemsInStock} item stok 0
           </div>
         </div>
-        <div className="p-4">
-          <div className="text-xs font-medium text-slate-500">Foto Master Terpasang</div>
+        <button
+          type="button"
+          onClick={() =>
+            setPhotoFilter((prev) => (prev === 'missing' ? 'all' : 'missing'))
+          }
+          className={`p-4 text-left transition-colors cursor-pointer ${
+            photoFilter === 'missing'
+              ? 'bg-amber-50/80'
+              : stats.itemsMissingPhoto > 0
+                ? 'hover:bg-amber-50/40'
+                : 'hover:bg-slate-50/70'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-500">
+            <span>Foto Master Terpasang</span>
+            {stats.itemsMissingPhoto > 0 && (
+              <span className="text-[11px] font-semibold text-amber-700">
+                {photoFilter === 'missing' ? 'Filter aktif' : 'Filter tanpa foto →'}
+              </span>
+            )}
+          </div>
           <div className="mt-1 text-2xl font-mono tabular-nums font-bold text-slate-900">
             {stats.itemsWithPhoto}{' '}
             <span className="text-sm font-normal text-slate-400">/ {rows.length}</span>
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500">
-            Otomatis sinkron ke semua lokasi
+            {stats.itemsMissingPhoto > 0 ? (
+              <span className="font-medium text-amber-700">
+                {stats.itemsMissingPhoto} barang belum ada foto
+              </span>
+            ) : (
+              'Semua barang sudah memiliki foto'
+            )}
           </div>
-        </div>
+        </button>
       </div>
 
       {uploadError && (
@@ -400,15 +430,52 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
 
               <button
                 type="button"
-                onClick={() => setMissingPhotoOnly((v) => !v)}
-                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
-                  missingPhotoOnly
+                aria-pressed={photoFilter === 'missing'}
+                onClick={() =>
+                  setPhotoFilter((prev) => (prev === 'missing' ? 'all' : 'missing'))
+                }
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                  photoFilter === 'missing'
                     ? 'bg-amber-50 border-amber-300 text-amber-900'
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                <ImageOff className="w-3.5 h-3.5" />
-                Belum Ada Foto ({stats.itemsMissingPhoto})
+                <ImageOff
+                  className={`w-3.5 h-3.5 ${
+                    photoFilter === 'missing' || stats.itemsMissingPhoto > 0
+                      ? 'text-amber-600'
+                      : 'text-slate-400'
+                  }`}
+                />
+                <span>
+                  Belum Ada Foto (
+                  <span
+                    className={
+                      stats.itemsMissingPhoto > 0 && photoFilter !== 'missing'
+                        ? 'font-mono font-semibold text-amber-700'
+                        : 'font-mono'
+                    }
+                  >
+                    {stats.itemsMissingPhoto}
+                  </span>
+                  )
+                </span>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={photoFilter === 'has_photo'}
+                onClick={() =>
+                  setPhotoFilter((prev) => (prev === 'has_photo' ? 'all' : 'has_photo'))
+                }
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                  photoFilter === 'has_photo'
+                    ? 'bg-blue-50 border-blue-300 text-blue-800'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Image className="w-3.5 h-3.5" />
+                Sudah Ada Foto ({stats.itemsWithPhoto})
               </button>
 
               <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
@@ -451,7 +518,7 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
                   setSearch('');
                   setCategoryFilter('all');
                   setInStockOnly(false);
-                  setMissingPhotoOnly(false);
+                  setPhotoFilter('all');
                 }}
                 className="mt-2 text-xs font-medium text-blue-600 hover:text-blue-700"
               >
@@ -514,7 +581,7 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
                                 disabled={isUploading}
                                 onClick={() => triggerPhotoUpload(row.item.kodeStok)}
                                 title={
-                                  row.item.photoUrl
+                                  row.hasPhoto
                                     ? 'Ganti foto master (langsung tampil di semua lokasi)'
                                     : 'Tambah foto master (langsung tampil di semua lokasi)'
                                 }
@@ -583,7 +650,7 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
                                 disabled={isUploading}
                                 className="px-2 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50 rounded-md transition-colors"
                               >
-                                {row.item.photoUrl ? 'Ganti Foto' : '+ Foto'}
+                                {row.hasPhoto ? 'Ganti Foto' : '+ Foto'}
                               </button>
                               <button
                                 type="button"
@@ -654,7 +721,7 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
                         ) : (
                           <Camera className="w-3.5 h-3.5" />
                         )}
-                        {row.item.photoUrl ? 'Ganti Foto' : 'Tambah Foto'}
+                        {row.hasPhoto ? 'Ganti Foto' : 'Tambah Foto'}
                       </button>
                     </div>
 
