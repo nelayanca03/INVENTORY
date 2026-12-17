@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowLeftRight, ArrowRight, Download, Search, ShieldAlert } from 'lucide-react';
-import type { LocationDoc, StockTransfer, UserProfile } from '../types';
+import { ArrowLeftRight, ArrowRight, CloudOff, Download, Search, ShieldAlert } from 'lucide-react';
+import { formatSyncDelay, type LocationDoc, type StockTransfer, type UserProfile } from '../types';
 import { exportTransfersReport } from '../lib/excelUtils';
 import { DateRangePicker, type DateRangeValue } from './DateRangePicker';
 
@@ -23,10 +23,16 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
 }) => {
   const [search, setSearch] = useState('');
   const [locationFilter, setLocationFilter] = useState('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'offline' | 'online'>('all');
   const [dateRange, setDateRange] = useState<DateRangeValue>({ start: '', end: '' });
   const [togglingPolicy, setTogglingPolicy] = useState(false);
 
   const locationById = useMemo(() => new Map(locations.map((l) => [l.id, l])), [locations]);
+
+  const offlineCount = useMemo(
+    () => transfers.filter((t) => Boolean(t.syncedFromOffline)).length,
+    [transfers]
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -41,6 +47,8 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       ) {
         return false;
       }
+      if (sourceFilter === 'offline' && !t.syncedFromOffline) return false;
+      if (sourceFilter === 'online' && t.syncedFromOffline) return false;
       if (fromTime || toTime) {
         const ts = new Date(t.createdAt).getTime();
         if (fromTime && ts < fromTime) return false;
@@ -59,7 +67,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       }
       return true;
     });
-  }, [transfers, locationFilter, dateRange, search, locationById]);
+  }, [transfers, locationFilter, sourceFilter, dateRange, search, locationById]);
 
   const totalMovedQty = useMemo(
     () => filtered.reduce((sum, t) => sum + t.qty, 0),
@@ -172,6 +180,23 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
             ))}
           </select>
 
+          {(profile.role === 'central_admin' || offlineCount > 0) && (
+            <select
+              value={sourceFilter}
+              onChange={(e) => setSourceFilter(e.target.value as 'all' | 'offline' | 'online')}
+              aria-label="Filter sumber input transfer"
+              className={`px-3 py-2 text-xs font-medium border rounded-lg ${
+                sourceFilter === 'offline'
+                  ? 'bg-amber-50 border-amber-300 text-amber-900'
+                  : 'bg-white border-slate-200 text-slate-700'
+              }`}
+            >
+              <option value="all">Semua Sumber</option>
+              <option value="offline">Input Offline / Telat ({offlineCount})</option>
+              <option value="online">Input Online</option>
+            </select>
+          )}
+
           <DateRangePicker
             value={dateRange}
             onChange={setDateRange}
@@ -235,17 +260,53 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                   const toLoc = locationById.get(t.toLocationId);
 
                   return (
-                    <tr key={t.id} className="hover:bg-slate-50/70 transition-colors">
+                    <tr
+                      key={t.id}
+                      className={
+                        t.syncedFromOffline
+                          ? 'bg-amber-50/40 hover:bg-amber-50/70 transition-colors'
+                          : 'hover:bg-slate-50/70 transition-colors'
+                      }
+                    >
                       <td className="py-3 px-4 whitespace-nowrap">
                         <div className="font-mono text-xs font-semibold text-slate-900">
                           {t.transferCode}
                         </div>
-                        <div className="text-[11px] text-slate-500 mt-0.5">
-                          {new Date(t.createdAt).toLocaleString('id-ID', {
-                            dateStyle: 'medium',
-                            timeStyle: 'short',
-                          })}
-                        </div>
+                        {t.syncedFromOffline ? (
+                          <div className="mt-1 space-y-0.5">
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+                              <CloudOff className="w-2.5 h-2.5 shrink-0" />
+                              {t.pendingSync
+                                ? 'Menunggu Sinkron'
+                                : `Offline · ${formatSyncDelay(t.syncDelaySeconds)}`}
+                            </span>
+                            {t.offlineRecordedAt && (
+                              <div className="text-[11px] font-mono text-amber-900">
+                                Input:{' '}
+                                {new Date(t.offlineRecordedAt).toLocaleString('id-ID', {
+                                  dateStyle: 'short',
+                                  timeStyle: 'short',
+                                })}
+                              </div>
+                            )}
+                            {!t.pendingSync && (
+                              <div className="text-[10px] font-mono text-slate-500">
+                                Online:{' '}
+                                {new Date(t.createdAt).toLocaleString('id-ID', {
+                                  dateStyle: 'short',
+                                  timeStyle: 'short',
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            {new Date(t.createdAt).toLocaleString('id-ID', {
+                              dateStyle: 'medium',
+                              timeStyle: 'short',
+                            })}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 font-mono text-xs font-semibold text-blue-700 whitespace-nowrap">
                         {t.kodeStok}

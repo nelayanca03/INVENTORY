@@ -22,6 +22,14 @@ export function getAuthToken(): string | null {
   return memoryToken;
 }
 
+function createClientRequestId(): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+      : Math.random().toString(36).slice(2, 10);
+  return `req_${Date.now().toString(36)}_${rand}`;
+}
+
 export function isStandaloneMode(): boolean {
   return backendMode === 'standalone';
 }
@@ -137,7 +145,10 @@ async function rawFetchJson<T>(
     headers.Authorization = `Bearer ${memoryToken}`;
   }
 
-  const maxAttempts = backendMode === 'server' ? 3 : 2;
+  const isWriteMethod = method !== 'GET' && method !== 'HEAD';
+  const hasIdempotencyKey =
+    Boolean(options.body && typeof options.body === 'object' && '_clientRequestId' in (options.body as Record<string, unknown>));
+  const maxAttempts = isWriteMethod && !hasIdempotencyKey ? 1 : backendMode === 'server' ? 3 : 2;
   let lastStatus = 0;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -277,17 +288,49 @@ export async function fetchSnapshot(): Promise<AppSnapshot> {
   return rawFetchJson<AppSnapshot>('/api/snapshot');
 }
 
+/**
+ * Direct authenticated mutation for sensitive password-verified operations.
+ * Never queues request bodies (which may contain confirmation passwords) into offline storage.
+ */
+export async function sendAuthenticatedMutation<T>(params: {
+  method: 'POST' | 'PATCH';
+  endpoint: string;
+  body: Record<string, unknown>;
+}): Promise<T> {
+  if (isOfflineNow() && !isStandaloneMode()) {
+    throw new ApiRequestError(
+      'Tindakan ini memerlukan koneksi online untuk verifikasi password di server.',
+      { status: 0, isConnectionOrProxyError: true }
+    );
+  }
+  return rawFetchJson<T>(params.endpoint, {
+    method: params.method,
+    body: params.body,
+  });
+}
+
 export async function mutateOrQueue<T>(params: {
   method: 'POST' | 'PATCH';
   endpoint: string;
   body: Record<string, unknown>;
   label: string;
 }): Promise<{ queuedOffline: boolean; data?: T }> {
+  const existingId =
+    typeof params.body._clientRequestId === 'string' && params.body._clientRequestId.trim()
+      ? params.body._clientRequestId.trim()
+      : createClientRequestId();
+
+  const payloadWithId: Record<string, unknown> = {
+    ...params.body,
+    _clientRequestId: existingId,
+  };
+
   if (isOfflineNow()) {
     await enqueueOfflineOp({
+      id: existingId,
       method: params.method,
       endpoint: params.endpoint,
-      body: params.body,
+      body: payloadWithId,
       label: params.label,
     });
     return { queuedOffline: true };
@@ -296,16 +339,17 @@ export async function mutateOrQueue<T>(params: {
   try {
     const data = await rawFetchJson<T>(params.endpoint, {
       method: params.method,
-      body: params.body,
+      body: payloadWithId,
     });
     return { queuedOffline: false, data };
   } catch (err) {
     if (err instanceof TypeError) {
-      // Network failure — queue automatically for offline sync
+      // Network failure — queue with the EXACT same clientRequestId so server deduplicates if it had already arrived
       await enqueueOfflineOp({
+        id: existingId,
         method: params.method,
         endpoint: params.endpoint,
-        body: params.body,
+        body: payloadWithId,
         label: params.label,
       });
       return { queuedOffline: true };
@@ -314,6 +358,8 @@ export async function mutateOrQueue<T>(params: {
   }
 }
 
+let flushInFlight: Promise<{ syncedCount: number; failedCount: number }> | null = null;
+
 export async function flushOfflineQueue(): Promise<{
   syncedCount: number;
   failedCount: number;
@@ -321,29 +367,56 @@ export async function flushOfflineQueue(): Promise<{
   if (isOfflineNow() || !memoryToken) {
     return { syncedCount: 0, failedCount: 0 };
   }
-  const pending = await listOfflineOps();
-  let syncedCount = 0;
-  let failedCount = 0;
-
-  for (const op of pending) {
-    try {
-      await rawFetchJson(op.endpoint, {
-        method: op.method,
-        body: op.body,
-      });
-      await removeOfflineOp(op.id);
-      syncedCount++;
-    } catch (err) {
-      if (err instanceof TypeError) {
-        // Still disconnected — stop flushing
-        break;
-      }
-      // Server rejected a stale/invalid offline op — remove so it doesn't block queue
-      await removeOfflineOp(op.id);
-      failedCount++;
-    }
+  if (flushInFlight) {
+    return flushInFlight;
   }
-  return { syncedCount, failedCount };
+
+  const run = async (): Promise<{ syncedCount: number; failedCount: number }> => {
+    const pending = await listOfflineOps();
+    let syncedCount = 0;
+    let failedCount = 0;
+
+    for (const op of pending) {
+      if (isOfflineNow()) break;
+      try {
+        const syncedBody: Record<string, unknown> = {
+          ...(op.body || {}),
+          _clientRequestId: op.id,
+          _offlineMeta: {
+            offlineRecordedAt: op.createdAt,
+            opId: op.id,
+          },
+        };
+        await rawFetchJson(op.endpoint, {
+          method: op.method,
+          body: syncedBody,
+        });
+        await removeOfflineOp(op.id);
+        syncedCount++;
+      } catch (err) {
+        if (err instanceof TypeError) {
+          // Still disconnected — keep op safely in queue and stop flushing
+          break;
+        }
+        if (
+          err instanceof ApiRequestError &&
+          (err.isConnectionOrProxyError || err.status === 0 || err.status === 401 || err.status >= 500)
+        ) {
+          // Transient server/proxy outage or expired session — NEVER drop queued stock input
+          break;
+        }
+        // Deterministic 4xx business validation rejection (e.g., item deleted or invalid) — remove so it does not block later ops
+        await removeOfflineOp(op.id);
+        failedCount++;
+      }
+    }
+    return { syncedCount, failedCount };
+  };
+
+  flushInFlight = run().finally(() => {
+    flushInFlight = null;
+  });
+  return flushInFlight;
 }
 
 /**

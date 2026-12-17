@@ -62,11 +62,35 @@ export async function loadCachedSnapshot(): Promise<AppSnapshot | null> {
   }
 }
 
-export async function enqueueOfflineOp(op: Omit<OfflineQueuedOp, 'id' | 'createdAt'>): Promise<OfflineQueuedOp> {
+const queueListeners = new Set<() => void>();
+
+export function subscribeOfflineQueue(listener: () => void): () => void {
+  queueListeners.add(listener);
+  return () => {
+    queueListeners.delete(listener);
+  };
+}
+
+function notifyQueueChanged(): void {
+  for (const listener of queueListeners) {
+    try {
+      listener();
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export async function enqueueOfflineOp(
+  op: Omit<OfflineQueuedOp, 'id' | 'createdAt'> & { id?: string; createdAt?: string }
+): Promise<OfflineQueuedOp> {
   const entry: OfflineQueuedOp = {
-    ...op,
-    id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
-    createdAt: new Date().toISOString(),
+    method: op.method,
+    endpoint: op.endpoint,
+    body: op.body,
+    label: op.label,
+    id: op.id || `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    createdAt: op.createdAt || new Date().toISOString(),
   };
   const db = await openOfflineDb();
   await new Promise<void>((resolve, reject) => {
@@ -76,6 +100,7 @@ export async function enqueueOfflineOp(op: Omit<OfflineQueuedOp, 'id' | 'created
     tx.onerror = () => reject(tx.error);
   });
   db.close();
+  notifyQueueChanged();
   return entry;
 }
 
@@ -104,4 +129,5 @@ export async function removeOfflineOp(id: string): Promise<void> {
     tx.onerror = () => reject(tx.error);
   });
   db.close();
+  notifyQueueChanged();
 }

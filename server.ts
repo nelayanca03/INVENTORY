@@ -103,6 +103,9 @@ interface TransferRecord {
   createdBy: string;
   createdByName: string;
   createdAt: string;
+  syncedFromOffline?: boolean;
+  offlineRecordedAt?: string;
+  syncDelaySeconds?: number;
 }
 
 interface MutationRecord {
@@ -120,6 +123,9 @@ interface MutationRecord {
   actorId: string;
   actorName: string;
   createdAt: string;
+  syncedFromOffline?: boolean;
+  offlineRecordedAt?: string;
+  syncDelaySeconds?: number;
 }
 
 interface OpnameEntryRecord {
@@ -159,12 +165,18 @@ interface OpnameLogRecord {
   actorId: string;
   actorName: string;
   createdAt: string;
+  syncedFromOffline?: boolean;
+  offlineRecordedAt?: string;
+  syncDelaySeconds?: number;
 }
 
 interface StoreData {
   seeded: boolean;
   periodLabel: string;
   allowInsufficientStockTransfer: boolean;
+  masterDeletePasswordSalt?: string;
+  masterDeletePasswordHash?: string;
+  processedOfflineOpIds?: string[];
   users: StoredUser[];
   locations: LocationRecord[];
   items: InventoryItemRecord[];
@@ -250,6 +262,7 @@ function sanitizePhotoUrl(raw: unknown): string {
   if (!val) return '';
   if (
     val.startsWith('/api/photos/') ||
+    val.startsWith('/catalog-photos/') ||
     val.startsWith('local://') ||
     val.startsWith('/src/assets/') ||
     val.startsWith('/assets/') ||
@@ -259,6 +272,38 @@ function sanitizePhotoUrl(raw: unknown): string {
     return val;
   }
   return '';
+}
+
+const BUILTIN_CATALOG_PHOTO_CODES: ReadonlySet<string> = (() => {
+  const codes = new Set<string>();
+  const dirs = [
+    path.resolve(process.cwd(), 'public', 'catalog-photos'),
+    path.resolve(process.cwd(), 'dist', 'catalog-photos'),
+  ];
+  for (const dir of dirs) {
+    if (!fs.existsSync(dir)) continue;
+    try {
+      for (const file of fs.readdirSync(dir)) {
+        if (file.toLowerCase().endsWith('.jpg')) {
+          codes.add(file.slice(0, -4).toUpperCase());
+        }
+      }
+    } catch {
+      // ignore read errors
+    }
+  }
+  return codes;
+})();
+
+function withCatalogPhoto<T extends { kodeStok: string; photoUrl: string }>(item: T): T {
+  if (item.photoUrl && item.photoUrl.trim() !== '') {
+    return item;
+  }
+  const code = item.kodeStok.trim().toUpperCase();
+  if (!code || !BUILTIN_CATALOG_PHOTO_CODES.has(code)) {
+    return item;
+  }
+  return { ...item, photoUrl: `/catalog-photos/${code}.jpg` };
 }
 
 function validateImageMagicBytes(buf: Buffer, mime: string): boolean {
@@ -291,6 +336,38 @@ function clampNonNegativeInt(raw: unknown, max = 10_000_000): number {
   const n = Math.round(Number(raw ?? 0));
   if (!Number.isFinite(n) || n < 0) return 0;
   return Math.min(max, n);
+}
+
+/**
+ * Strict integer parser for stock quantities: rejects empty strings, booleans,
+ * decimals, negative numbers, NaN/Infinity, and values above max.
+ */
+function parseStrictNonNegativeInt(raw: unknown, max = 10_000_000): number | null {
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || n < 0 || n > max) return null;
+    return n;
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0 || raw > max) return null;
+    return raw;
+  }
+  return null;
+}
+
+function extractClientRequestId(rawBody: unknown): string | undefined {
+  if (!rawBody || typeof rawBody !== 'object') return undefined;
+  const body = rawBody as { _clientRequestId?: unknown; _offlineMeta?: { opId?: unknown } };
+  const raw = body._clientRequestId ?? body._offlineMeta?.opId;
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 64);
+  return clean || undefined;
 }
 
 function makeId(prefix: string): string {
@@ -368,6 +445,49 @@ function computeSaldoAkhir(ledger: StockLedgerRecord): number {
     ledger.costingTransfer +
     ledger.costingLainnya;
   return Math.max(0, ledger.awal + ledger.barangMasuk - ledger.btRetur - costingTotal);
+}
+
+interface OfflineSyncFields {
+  opId?: string;
+  syncedFromOffline?: boolean;
+  offlineRecordedAt?: string;
+  syncDelaySeconds?: number;
+}
+
+function extractOfflineSyncMeta(rawBody: unknown, nowIso: string): OfflineSyncFields {
+  if (!rawBody || typeof rawBody !== 'object') return {};
+  const meta = (rawBody as { _offlineMeta?: unknown })._offlineMeta;
+  if (!meta || typeof meta !== 'object') return {};
+  const rawRecorded = String((meta as { offlineRecordedAt?: unknown }).offlineRecordedAt ?? '').trim();
+  const rawOpId = String((meta as { opId?: unknown }).opId ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 48);
+  const recordedMs = Date.parse(rawRecorded);
+  if (!Number.isFinite(recordedMs)) return {};
+  const nowMs = Date.parse(nowIso);
+  const maxAgeMs = 90 * 24 * 60 * 60 * 1000;
+  const clampedMs = Math.max(nowMs - maxAgeMs, Math.min(nowMs, recordedMs));
+  const syncDelaySeconds = Math.max(0, Math.round((nowMs - clampedMs) / 1000));
+  return {
+    opId: rawOpId || undefined,
+    syncedFromOffline: true,
+    offlineRecordedAt: new Date(clampedMs).toISOString(),
+    syncDelaySeconds,
+  };
+}
+
+function toOfflineAuditProps(meta: OfflineSyncFields): {
+  syncedFromOffline?: boolean;
+  offlineRecordedAt?: string;
+  syncDelaySeconds?: number;
+} {
+  if (!meta.syncedFromOffline) return {};
+  return {
+    syncedFromOffline: true,
+    offlineRecordedAt: meta.offlineRecordedAt,
+    syncDelaySeconds: meta.syncDelaySeconds,
+  };
 }
 
 // =============================================================================
@@ -454,7 +574,21 @@ function deduplicateStockLevels(levels: StockLedgerRecord[]): StockLedgerRecord[
     const locationId = String(raw?.locationId ?? '').trim();
     if (!kodeStok || !locationId) continue;
     const key = `${kodeStok}__${locationId}`;
-    const normalized: StockLedgerRecord = { ...raw, id: key, kodeStok, locationId };
+    const normalized: StockLedgerRecord = {
+      ...raw,
+      id: key,
+      kodeStok,
+      locationId,
+      awal: clampNonNegativeInt(raw?.awal),
+      barangMasuk: clampNonNegativeInt(raw?.barangMasuk),
+      btRetur: clampNonNegativeInt(raw?.btRetur),
+      costingPecah: clampNonNegativeInt(raw?.costingPecah),
+      costingRusak: clampNonNegativeInt(raw?.costingRusak),
+      costingPemakaian: clampNonNegativeInt(raw?.costingPemakaian),
+      costingTransfer: clampNonNegativeInt(raw?.costingTransfer),
+      costingLainnya: clampNonNegativeInt(raw?.costingLainnya),
+      fisik: clampNonNegativeInt(raw?.fisik),
+    };
     const existing = byKey.get(key);
     if (!existing) {
       byKey.set(key, normalized);
@@ -481,6 +615,13 @@ function loadStore(): StoreData {
         seeded: Boolean(parsed.seeded),
         periodLabel: typeof parsed.periodLabel === 'string' ? parsed.periodLabel : fallback.periodLabel,
         allowInsufficientStockTransfer: Boolean(parsed.allowInsufficientStockTransfer),
+        masterDeletePasswordSalt:
+          typeof parsed.masterDeletePasswordSalt === 'string' ? parsed.masterDeletePasswordSalt : '',
+        masterDeletePasswordHash:
+          typeof parsed.masterDeletePasswordHash === 'string' ? parsed.masterDeletePasswordHash : '',
+        processedOfflineOpIds: Array.isArray(parsed.processedOfflineOpIds)
+          ? parsed.processedOfflineOpIds.filter((id): id is string => typeof id === 'string').slice(-2000)
+          : [],
         users: Array.isArray(parsed.users) ? parsed.users : [],
         locations: Array.isArray(parsed.locations) && parsed.locations.length > 0 ? parsed.locations : fallback.locations,
         items: deduplicateMasterItems(rawItems),
@@ -513,6 +654,24 @@ function hasAnyAdmin(): boolean {
 }
 
 const sseClients = new Set<Response>();
+
+function isDuplicateOfflineOp(opId?: string): boolean {
+  if (!opId) return false;
+  return Boolean(store.processedOfflineOpIds?.includes(opId));
+}
+
+function markOfflineOpProcessed(opId?: string): void {
+  if (!opId) return;
+  if (!Array.isArray(store.processedOfflineOpIds)) {
+    store.processedOfflineOpIds = [];
+  }
+  if (!store.processedOfflineOpIds.includes(opId)) {
+    store.processedOfflineOpIds.push(opId);
+    if (store.processedOfflineOpIds.length > 2000) {
+      store.processedOfflineOpIds = store.processedOfflineOpIds.slice(-2000);
+    }
+  }
+}
 
 function saveStoreAndBroadcast(): void {
   store.items = deduplicateMasterItems(store.items);
@@ -793,13 +952,16 @@ async function startServer(): Promise<void> {
       seeded: store.seeded,
       periodLabel: store.periodLabel,
       allowInsufficientStockTransfer: Boolean(store.allowInsufficientStockTransfer),
+      hasCustomMasterDeletePassword: Boolean(
+        store.masterDeletePasswordSalt && store.masterDeletePasswordHash
+      ),
       locations: store.locations,
-      items: store.items,
+      items: store.items.map(withCatalogPhoto),
       stockLevels: store.stockLevels,
       opnameSessions: store.opnameSessions.slice(0, 365),
       opnameLogs: isAdmin ? store.opnameLogs.slice(0, 600) : [],
       transfers: store.transfers.slice(0, 500),
-      mutations: store.mutations.slice(0, 600),
+      mutations: isAdmin ? store.mutations.slice(0, 600) : [],
       users: isAdmin ? store.users.map(toPublicUser) : [],
     });
   });
@@ -933,6 +1095,51 @@ async function startServer(): Promise<void> {
     res.json({ allowInsufficientStockTransfer: store.allowInsufficientStockTransfer });
   });
 
+  // --- Master Data Delete Password Policy (Admin Only) ---
+  app.patch(
+    '/api/settings/master-delete-password',
+    requireAuth,
+    requireCentralAdmin,
+    (req: AuthenticatedRequest, res) => {
+      const currentAdminPassword = String(req.body?.currentAdminPassword ?? '');
+      const clearCustom = Boolean(req.body?.clear);
+      const newPassword = String(req.body?.newPassword ?? '');
+
+      const adminRecord = store.users.find((u) => u.id === req.user!.id);
+      if (
+        !adminRecord ||
+        !currentAdminPassword ||
+        !verifyPassword(currentAdminPassword, adminRecord.passwordSalt, adminRecord.passwordHash)
+      ) {
+        res.status(403).json({
+          error: 'Password login Admin Pusat salah. Verifikasi gagal.',
+        });
+        return;
+      }
+
+      if (clearCustom) {
+        store.masterDeletePasswordSalt = '';
+        store.masterDeletePasswordHash = '';
+        saveStoreAndBroadcast();
+        res.json({ hasCustomMasterDeletePassword: false });
+        return;
+      }
+
+      if (newPassword.length < 6) {
+        res.status(400).json({
+          error: 'Password hapus Master Data minimal 6 karakter.',
+        });
+        return;
+      }
+
+      const { salt, hash } = hashPassword(newPassword);
+      store.masterDeletePasswordSalt = salt;
+      store.masterDeletePasswordHash = hash;
+      saveStoreAndBroadcast();
+      res.json({ hasCustomMasterDeletePassword: true });
+    }
+  );
+
   // --- Locations Management (Admin) ---
   app.post('/api/locations', requireAuth, requireCentralAdmin, (req: AuthenticatedRequest, res) => {
     const code = sanitizeLocationCode(req.body?.code);
@@ -1059,6 +1266,33 @@ async function startServer(): Promise<void> {
     }
 
     const now = new Date().toISOString();
+    const requestId = extractClientRequestId(req.body);
+    const offlineMeta = extractOfflineSyncMeta(req.body, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOp(dedupId)) {
+      res.status(200).json({ deduplicated: true });
+      return;
+    }
+
+    // Deduplicate and strictly validate initialStocks per locationId
+    const initialByLoc = new Map<string, number>();
+    for (const entry of initialStocks) {
+      const locId = String(entry.locationId ?? '').trim();
+      if (!locId) continue;
+      const rawQty: unknown = entry.qty;
+      if (rawQty === undefined || rawQty === null || rawQty === '' || rawQty === 0 || rawQty === '0') {
+        continue;
+      }
+      const parsedQty = parseStrictNonNegativeInt(rawQty);
+      if (parsedQty === null) {
+        res.status(400).json({ error: 'Stok awal harus berupa bilangan bulat >= 0 (tanpa desimal).' });
+        return;
+      }
+      if (parsedQty > 0 && !initialByLoc.has(locId)) {
+        initialByLoc.set(locId, parsedQty);
+      }
+    }
+
     const item: InventoryItemRecord = {
       kodeStok,
       name,
@@ -1076,10 +1310,7 @@ async function startServer(): Promise<void> {
     };
     store.items.push(item);
 
-    for (const entry of initialStocks) {
-      const locId = String(entry.locationId ?? '');
-      const qty = clampNonNegativeInt(entry.qty);
-      if (!locId || qty <= 0) continue;
+    for (const [locId, qty] of initialByLoc.entries()) {
       if (!store.locations.some((l) => l.id === locId)) continue;
       if (!canManageLocation(req.user!, locId)) continue;
 
@@ -1104,9 +1335,11 @@ async function startServer(): Promise<void> {
         actorId: req.user!.id,
         actorName: req.user!.displayName,
         createdAt: now,
+        ...toOfflineAuditProps(offlineMeta),
       });
     }
 
+    markOfflineOpProcessed(dedupId);
     saveStoreAndBroadcast();
     res.status(201).json({ item });
   });
@@ -1228,12 +1461,59 @@ async function startServer(): Promise<void> {
     res.sendFile(targetPath);
   });
 
-  // --- Delete Data by Selected Location(s) or All (Admin Pusat / Branch Admin for own branch) ---
+  const verifyMasterDeletePassword = (
+    reqUser: PublicUser,
+    suppliedPassword: string
+  ): { ok: boolean; error?: string } => {
+    if (!suppliedPassword) {
+      return {
+        ok: false,
+        error: 'Masukkan password konfirmasi untuk menghapus data Master / inventory.',
+      };
+    }
+    if (store.masterDeletePasswordSalt && store.masterDeletePasswordHash) {
+      const valid = verifyPassword(
+        suppliedPassword,
+        store.masterDeletePasswordSalt,
+        store.masterDeletePasswordHash
+      );
+      if (!valid) {
+        return {
+          ok: false,
+          error: 'Password hapus Master Data salah. Penghapusan dibatalkan.',
+        };
+      }
+      return { ok: true };
+    }
+    const currentUserRecord = store.users.find((u) => u.id === reqUser.id);
+    if (
+      !currentUserRecord ||
+      !verifyPassword(
+        suppliedPassword,
+        currentUserRecord.passwordSalt,
+        currentUserRecord.passwordHash
+      )
+    ) {
+      return {
+        ok: false,
+        error: 'Password konfirmasi salah. Masukkan password akun Anda untuk melanjutkan hapus.',
+      };
+    }
+    return { ok: true };
+  };
+
+  // --- Delete Data by Selected Location(s) or All (Password-Protected) ---
   app.post('/api/data/delete', requireAuth, (req: AuthenticatedRequest, res) => {
     if (req.user!.role === 'branch_staff') {
       res.status(403).json({
         error: 'Staf Cabang tidak memiliki izin untuk menghapus data inventory.',
       });
+      return;
+    }
+
+    const pwCheck = verifyMasterDeletePassword(req.user!, String(req.body?.password ?? ''));
+    if (!pwCheck.ok) {
+      res.status(403).json({ error: pwCheck.error });
       return;
     }
 
@@ -1344,12 +1624,18 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // --- Delete Single Item from Selected Location(s) or Permanently from Master ---
+  // --- Delete Single Item from Selected Location(s) or Permanently from Master (Password-Protected) ---
   app.post('/api/items/:kodeStok/delete', requireAuth, (req: AuthenticatedRequest, res) => {
     if (req.user!.role === 'branch_staff') {
       res.status(403).json({
         error: 'Staf Cabang tidak memiliki izin untuk menghapus item.',
       });
+      return;
+    }
+
+    const pwCheck = verifyMasterDeletePassword(req.user!, String(req.body?.password ?? ''));
+    if (!pwCheck.ok) {
+      res.status(403).json({ error: pwCheck.error });
       return;
     }
 
@@ -1429,14 +1715,8 @@ async function startServer(): Promise<void> {
     res.json({ removedFromMaster, kodeStok });
   });
 
-  // --- Clear Mutation History (All or Location-Scoped) ---
-  app.post('/api/mutations/clear', requireAuth, (req: AuthenticatedRequest, res) => {
-    if (req.user!.role === 'branch_staff') {
-      res.status(403).json({
-        error: 'Hanya Admin Pusat atau Admin Cabang yang dapat menghapus riwayat mutasi.',
-      });
-      return;
-    }
+  // --- Clear Mutation History (Central Admin Only) ---
+  app.post('/api/mutations/clear', requireAuth, requireCentralAdmin, (req: AuthenticatedRequest, res) => {
 
     const requestedLoc = String(req.body?.locationId ?? 'all').trim();
     const beforeCount = store.mutations.length;
@@ -1472,9 +1752,17 @@ async function startServer(): Promise<void> {
     const kodeStok = sanitizeKodeStok(req.body?.kodeStok);
     const locationId = String(req.body?.locationId ?? '').trim();
     const mode = String(req.body?.mode ?? '') as MutationType;
-    const amount = clampNonNegativeInt(req.body?.amount);
+    const parsedAmount = parseStrictNonNegativeInt(req.body?.amount);
     const referenceCode = String(req.body?.referenceCode ?? '').trim().slice(0, 64);
     const notes = String(req.body?.notes ?? '').trim().slice(0, 300);
+
+    if (parsedAmount === null) {
+      res.status(400).json({
+        error: 'Jumlah stok harus berupa bilangan bulat >= 0 (tanpa tanda koma, desimal, atau huruf).',
+      });
+      return;
+    }
+    const amount = parsedAmount;
 
     const item = store.items.find((i) => i.kodeStok === kodeStok);
     if (!item) {
@@ -1491,6 +1779,14 @@ async function startServer(): Promise<void> {
     }
 
     const now = new Date().toISOString();
+    const requestId = extractClientRequestId(req.body);
+    const offlineMeta = extractOfflineSyncMeta(req.body, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOp(dedupId)) {
+      res.status(200).json({ deduplicated: true });
+      return;
+    }
+
     const ledger = findOrInitLedger(kodeStok, locationId, req.user!.id, now);
     const saldoBefore = computeSaldoAkhir(ledger);
     const fisikBefore = ledger.fisik;
@@ -1502,6 +1798,10 @@ async function startServer(): Promise<void> {
     if (mode === 'stock_in') {
       if (amount <= 0) {
         res.status(400).json({ error: 'Jumlah barang masuk harus lebih dari 0.' });
+        return;
+      }
+      if (ledger.fisik + amount > 10_000_000 || ledger.barangMasuk + amount > 10_000_000) {
+        res.status(400).json({ error: 'Jumlah melebihi batas maksimum pencatatan stok (10.000.000).' });
         return;
       }
       ledger.barangMasuk += amount;
@@ -1559,8 +1859,10 @@ async function startServer(): Promise<void> {
       actorId: req.user!.id,
       actorName: req.user!.displayName,
       createdAt: now,
+      ...toOfflineAuditProps(offlineMeta),
     });
 
+    markOfflineOpProcessed(dedupId);
     saveStoreAndBroadcast();
     res.json({ ledger, saldoAkhir: computeSaldoAkhir(ledger) });
   });
@@ -1594,6 +1896,14 @@ async function startServer(): Promise<void> {
     }
 
     const now = new Date().toISOString();
+    const requestId = extractClientRequestId(req.body);
+    const offlineMeta = extractOfflineSyncMeta(req.body, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOp(dedupId)) {
+      res.status(200).json({ deduplicated: true });
+      return;
+    }
+    const offlineProps = toOfflineAuditProps(offlineMeta);
     const refCode = `OPN-${checkDate.replace(/-/g, '')}`;
     const sessionId = `${locationId}__${checkDate}`;
     const existingSession = store.opnameSessions.find((s) => s.id === sessionId);
@@ -1604,17 +1914,56 @@ async function startServer(): Promise<void> {
       }
     }
 
-    let checkedCount = 0;
-    let changedCount = 0;
-
+    // Deduplicate & strictly validate all incoming opname entries before applying any write
+    const dedupEntries = new Map<
+      string,
+      { item: InventoryItemRecord; fisikAwal: number; fisikSesudah: number; entryNotes: string }
+    >();
     for (const raw of rawEntries) {
       const kodeStok = sanitizeKodeStok(raw?.kodeStok);
       const item = store.items.find((i) => i.kodeStok === kodeStok);
       if (!item) continue;
 
-      const fisikAwal = clampNonNegativeInt(raw?.fisikAwal);
-      const fisikSesudah = clampNonNegativeInt(raw?.fisikSesudah);
+      const parsedSesudah = parseStrictNonNegativeInt(raw?.fisikSesudah);
+      if (parsedSesudah === null) {
+        res.status(400).json({
+          error: `Nilai fisik sesudah untuk ${kodeStok} tidak valid (harus bilangan bulat >= 0).`,
+        });
+        return;
+      }
+      const existingLedger = store.stockLevels.find(
+        (s) => s.kodeStok === kodeStok && s.locationId === locationId
+      );
+      const parsedAwal =
+        raw?.fisikAwal !== undefined && raw?.fisikAwal !== null && raw?.fisikAwal !== ''
+          ? parseStrictNonNegativeInt(raw.fisikAwal)
+          : existingLedger?.fisik ?? 0;
+      if (parsedAwal === null) {
+        res.status(400).json({
+          error: `Nilai fisik awal untuk ${kodeStok} tidak valid.`,
+        });
+        return;
+      }
+
       const entryNotes = String(raw?.notes ?? '').trim().slice(0, 200);
+      dedupEntries.set(kodeStok, {
+        item,
+        fisikAwal: parsedAwal,
+        fisikSesudah: parsedSesudah,
+        entryNotes,
+      });
+    }
+
+    if (dedupEntries.size === 0) {
+      res.status(400).json({ error: 'Tidak ada Kode Stok valid yang ditemukan.' });
+      return;
+    }
+
+    let checkedCount = 0;
+    let changedCount = 0;
+
+    for (const [kodeStok, entry] of dedupEntries.entries()) {
+      const { item, fisikAwal, fisikSesudah, entryNotes } = entry;
 
       mergedMap.set(kodeStok, {
         kodeStok,
@@ -1659,6 +2008,7 @@ async function startServer(): Promise<void> {
         actorId: req.user!.id,
         actorName: req.user!.displayName,
         createdAt: now,
+        ...offlineProps,
       });
 
       if (delta !== 0 || !existingSession) {
@@ -1680,17 +2030,13 @@ async function startServer(): Promise<void> {
           actorId: req.user!.id,
           actorName: req.user!.displayName,
           createdAt: now,
+          ...offlineProps,
         });
       }
     }
 
     if (store.opnameLogs.length > 2000) {
       store.opnameLogs = store.opnameLogs.slice(0, 2000);
-    }
-
-    if (checkedCount === 0) {
-      res.status(400).json({ error: 'Tidak ada Kode Stok valid yang ditemukan.' });
-      return;
     }
 
     const sessionRecord: OpnameSessionRecord = {
@@ -1714,6 +2060,7 @@ async function startServer(): Promise<void> {
     // Keep newest dates first
     store.opnameSessions.sort((a, b) => b.checkDate.localeCompare(a.checkDate));
 
+    markOfflineOpProcessed(dedupId);
     saveStoreAndBroadcast();
     res.json({
       session: sessionRecord,
@@ -1753,6 +2100,15 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const now = new Date().toISOString();
+    const requestId = extractClientRequestId(req.body);
+    const offlineMeta = extractOfflineSyncMeta(req.body, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOp(dedupId)) {
+      res.status(200).json({ deduplicated: true });
+      return;
+    }
+
     const boundedDelta = Math.max(-10_000_000, Math.min(10_000_000, Number.isFinite(rawDelta) ? rawDelta : 0));
     const logEntry: OpnameLogRecord = {
       id: makeId('olog'),
@@ -1770,13 +2126,15 @@ async function startServer(): Promise<void> {
       notes,
       actorId: req.user!.id,
       actorName: req.user!.displayName,
-      createdAt: new Date().toISOString(),
+      createdAt: now,
+      ...toOfflineAuditProps(offlineMeta),
     };
 
     store.opnameLogs.unshift(logEntry);
     if (store.opnameLogs.length > 2000) {
       store.opnameLogs = store.opnameLogs.slice(0, 2000);
     }
+    markOfflineOpProcessed(dedupId);
     saveStoreAndBroadcast();
     res.status(201).json({ log: logEntry });
   });
@@ -1786,8 +2144,16 @@ async function startServer(): Promise<void> {
     const kodeStok = sanitizeKodeStok(req.body?.kodeStok);
     const fromLocationId = String(req.body?.fromLocationId ?? '').trim();
     const toLocationId = String(req.body?.toLocationId ?? '').trim();
-    const qty = clampNonNegativeInt(req.body?.qty);
+    const parsedQty = parseStrictNonNegativeInt(req.body?.qty);
     const notes = String(req.body?.notes ?? '').trim().slice(0, 300);
+
+    if (parsedQty === null || parsedQty <= 0) {
+      res.status(400).json({
+        error: 'Jumlah transfer harus berupa bilangan bulat lebih dari 0 (tanpa desimal).',
+      });
+      return;
+    }
+    const qty = parsedQty;
 
     const item = store.items.find((i) => i.kodeStok === kodeStok);
     if (!item) {
@@ -1810,12 +2176,17 @@ async function startServer(): Promise<void> {
       });
       return;
     }
-    if (qty <= 0) {
-      res.status(400).json({ error: 'Jumlah transfer harus lebih dari 0.' });
-      return;
-    }
 
     const now = new Date().toISOString();
+    const requestId = extractClientRequestId(req.body);
+    const offlineMeta = extractOfflineSyncMeta(req.body, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOp(dedupId)) {
+      res.status(200).json({ deduplicated: true });
+      return;
+    }
+    const offlineProps = toOfflineAuditProps(offlineMeta);
+
     const fromLedger = findOrInitLedger(kodeStok, fromLocationId, req.user!.id, now);
     const fromAvailable = fromLedger.fisik;
     const isShortStockOverride = qty > fromAvailable;
@@ -1828,6 +2199,10 @@ async function startServer(): Promise<void> {
     }
 
     const toLedger = findOrInitLedger(kodeStok, toLocationId, req.user!.id, now);
+    if (toLedger.fisik + qty > 10_000_000 || toLedger.barangMasuk + qty > 10_000_000) {
+      res.status(400).json({ error: 'Jumlah stok tujuan melebihi batas maksimum (10.000.000).' });
+      return;
+    }
     const toAvailableBefore = toLedger.fisik;
 
     // Immediately deduct from origin and credit destination
@@ -1842,7 +2217,11 @@ async function startServer(): Promise<void> {
     toLedger.updatedAt = now;
 
     const transferId = makeId('trf');
-    const transferCode = `TRF-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const year = new Date().getFullYear();
+    let transferCode = `TRF-${year}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    while (store.transfers.some((t) => t.transferCode === transferCode)) {
+      transferCode = `TRF-${year}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    }
     const overrideSuffix = isShortStockOverride
       ? ` [Override stok kurang: tersedia ${fromAvailable}]`
       : '';
@@ -1860,6 +2239,7 @@ async function startServer(): Promise<void> {
       createdBy: req.user!.id,
       createdByName: req.user!.displayName,
       createdAt: now,
+      ...offlineProps,
     };
     store.transfers.unshift(transfer);
 
@@ -1878,6 +2258,7 @@ async function startServer(): Promise<void> {
       actorId: req.user!.id,
       actorName: req.user!.displayName,
       createdAt: now,
+      ...offlineProps,
     });
 
     store.mutations.unshift({
@@ -1895,14 +2276,16 @@ async function startServer(): Promise<void> {
       actorId: req.user!.id,
       actorName: req.user!.displayName,
       createdAt: now,
+      ...offlineProps,
     });
 
+    markOfflineOpProcessed(dedupId);
     saveStoreAndBroadcast();
     res.status(201).json({ transfer });
   });
 
-  // --- Bulk Import Based Strictly on Kode Stok (Product Code) ---
-  app.post('/api/import', requireAuth, (req: AuthenticatedRequest, res) => {
+  // --- Bulk Import Based Strictly on Kode Stok (Central Admin Only) ---
+  app.post('/api/import', requireAuth, requireCentralAdmin, (req: AuthenticatedRequest, res) => {
     const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
     const mode = req.body?.mode === 'add' ? 'add' : 'set';
     const targetLocationId = String(req.body?.locationId ?? '').trim();
@@ -1921,9 +2304,19 @@ async function startServer(): Promise<void> {
     }
 
     const now = new Date().toISOString();
+    const requestId = extractClientRequestId(req.body);
+    const offlineMeta = extractOfflineSyncMeta(req.body, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOp(dedupId)) {
+      res.status(200).json({ deduplicated: true, importedCount: 0, skippedCount: 0 });
+      return;
+    }
+
     const batchRef = `IMP-${now.slice(2, 10).replace(/-/g, '')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
     let importedCount = 0;
     let skippedCount = 0;
+    let duplicateCount = 0;
+    const seenInBatch = new Set<string>();
     const batchBeforeByCode = new Map<string, number>();
     const batchAfterByCode = new Map<string, number>();
     const batchNameByCode = new Map<string, string>();
@@ -1935,11 +2328,25 @@ async function startServer(): Promise<void> {
         skippedCount++;
         continue;
       }
+      // Prevent duplicate Kode Stok rows in the same Excel batch from double-adding or silently overwriting
+      if (seenInBatch.has(kodeStok)) {
+        duplicateCount++;
+        skippedCount++;
+        continue;
+      }
+
+      const rawQtyVal = raw?.opnameQty ?? raw?.qty ?? 0;
+      const parsedQty = parseStrictNonNegativeInt(rawQtyVal);
+      if (parsedQty === null) {
+        skippedCount++;
+        continue;
+      }
+      seenInBatch.add(kodeStok);
 
       const category = (String(raw?.category ?? '').trim() || 'GUDANG STOCK').slice(0, 60);
       const subCategory = (String(raw?.subCategory ?? '').trim() || category).slice(0, 60);
       const unit = (String(raw?.unit ?? '').trim() || 'PCS').slice(0, 24);
-      const qty = clampNonNegativeInt(raw?.opnameQty ?? raw?.qty);
+      const qty = parsedQty;
       const unitPrice = raw?.unitPrice !== undefined ? clampNonNegativeInt(raw.unitPrice, 1_000_000_000) : null;
 
       let item = store.items.find((i) => i.kodeStok === kodeStok);
@@ -1976,8 +2383,8 @@ async function startServer(): Promise<void> {
       }
 
       if (mode === 'add') {
-        ledger.barangMasuk += qty;
-        ledger.fisik += qty;
+        ledger.barangMasuk = Math.min(10_000_000, ledger.barangMasuk + qty);
+        ledger.fisik = Math.min(10_000_000, ledger.fisik + qty);
       } else {
         // Set Opname Qty: reset period opening & physical to imported Opname Qty
         ledger.awal = qty;
@@ -2034,22 +2441,22 @@ async function startServer(): Promise<void> {
         actorId: req.user!.id,
         actorName: req.user!.displayName,
         createdAt: now,
+        ...toOfflineAuditProps(offlineMeta),
       });
     }
 
+    markOfflineOpProcessed(dedupId);
     saveStoreAndBroadcast();
-    res.json({ importedCount: uniqueCodes.length, totalRowsProcessed: importedCount, skippedCount });
+    res.json({
+      importedCount: uniqueCodes.length,
+      totalRowsProcessed: importedCount,
+      skippedCount,
+      duplicateCount,
+    });
   });
 
-  // --- Bulk Import Master Barang Only (Deduplicated by Kode Stok, Does Not Alter Location Stock) ---
-  app.post('/api/import/master', requireAuth, (req: AuthenticatedRequest, res) => {
-    if (req.user!.role === 'branch_staff') {
-      res.status(403).json({
-        error: 'Hanya Admin Pusat atau Admin Cabang yang dapat mengimpor Master Barang.',
-      });
-      return;
-    }
-
+  // --- Bulk Import Master Barang Only (Central Admin Only) ---
+  app.post('/api/import/master', requireAuth, requireCentralAdmin, (req: AuthenticatedRequest, res) => {
     const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
     if (rows.length === 0) {
       res.status(400).json({ error: 'Tidak ada baris data master untuk diimpor.' });
@@ -2057,6 +2464,20 @@ async function startServer(): Promise<void> {
     }
 
     const now = new Date().toISOString();
+    const requestId = extractClientRequestId(req.body);
+    const offlineMeta = extractOfflineSyncMeta(req.body, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOp(dedupId)) {
+      res.status(200).json({
+        deduplicated: true,
+        createdCount: 0,
+        updatedCount: 0,
+        skippedCount: 0,
+        totalMaster: store.items.length,
+      });
+      return;
+    }
+
     let createdCount = 0;
     let updatedCount = 0;
     let skippedCount = 0;
@@ -2065,7 +2486,7 @@ async function startServer(): Promise<void> {
     for (const raw of rows) {
       const kodeStok = sanitizeKodeStok(raw?.productCode ?? raw?.kodeStok);
       const name = String(raw?.productName ?? raw?.name ?? '').trim().slice(0, 140);
-      if (kodeStok.length < 2 || name.length < 2) {
+      if (kodeStok.length < 2 || name.length < 2 || seenInBatch.has(kodeStok)) {
         skippedCount++;
         continue;
       }
@@ -2104,13 +2525,12 @@ async function startServer(): Promise<void> {
         if (unitPrice !== null && unitPrice > 0) item.unitPrice = unitPrice;
         if (incomingPhoto) item.photoUrl = incomingPhoto;
         item.updatedAt = now;
-        if (!seenInBatch.has(kodeStok)) {
-          updatedCount++;
-        }
+        updatedCount++;
       }
       seenInBatch.add(kodeStok);
     }
 
+    markOfflineOpProcessed(dedupId);
     saveStoreAndBroadcast();
     res.json({
       createdCount,

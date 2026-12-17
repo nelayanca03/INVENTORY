@@ -10,6 +10,7 @@ import {
   ImageOff,
   LayoutGrid,
   Loader2,
+  Lock,
   Plus,
   Search,
   Table2,
@@ -246,7 +247,7 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-auto">
-          {profile.role !== 'branch_staff' && (
+          {profile.role === 'central_admin' && (
             <button
               type="button"
               onClick={onOpenImportMaster}
@@ -260,9 +261,10 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
             <button
               type="button"
               onClick={onOpenDeleteData}
+              title="Memerlukan verifikasi password untuk menghapus data Master"
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg transition-colors whitespace-nowrap"
             >
-              <Trash2 className="w-3.5 h-3.5" />
+              <Lock className="w-3.5 h-3.5" />
               Hapus Data
             </button>
           )}
@@ -604,7 +606,7 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
                                   type="button"
                                   onClick={() => onOpenDeleteItem(row.item)}
                                   className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors"
-                                  title="Hapus dari lokasi tertentu atau Master"
+                                  title="Hapus dari lokasi tertentu atau Master (wajib password)"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>

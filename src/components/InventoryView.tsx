@@ -462,7 +462,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               </button>
             )}
 
-            {items.length > 0 && !opnameMode && (
+            {profile.role === 'central_admin' && items.length > 0 && !opnameMode && (
               <button
                 type="button"
                 onClick={() =>

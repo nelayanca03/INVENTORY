@@ -172,57 +172,59 @@ export const ItemDetailDrawer: React.FC<ItemDetailDrawerProps> = ({
             </div>
           </div>
 
-          <div>
-            <h3 className="text-xs font-semibold text-slate-900 mb-3">
-              Riwayat Mutasi Terbaru ({itemMutations.length})
-            </h3>
-            {itemMutations.length === 0 ? (
-              <p className="text-xs text-slate-500 py-4 text-center border border-slate-200 rounded-lg">
-                Belum ada mutasi tercatat untuk kode stok ini.
-              </p>
-            ) : (
-              <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
-                {itemMutations.map((m) => {
-                  const loc = locationById.get(m.locationId);
-                  return (
-                    <div key={m.id} className="px-4 py-3 flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium text-slate-900">
-                          {MUTATION_TYPE_LABELS[m.type]} · {loc?.code || m.locationId}
+          {profile.role === 'central_admin' && (
+            <div>
+              <h3 className="text-xs font-semibold text-slate-900 mb-3">
+                Riwayat Mutasi Terbaru ({itemMutations.length})
+              </h3>
+              {itemMutations.length === 0 ? (
+                <p className="text-xs text-slate-500 py-4 text-center border border-slate-200 rounded-lg">
+                  Belum ada mutasi tercatat untuk kode stok ini.
+                </p>
+              ) : (
+                <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
+                  {itemMutations.map((m) => {
+                    const loc = locationById.get(m.locationId);
+                    return (
+                      <div key={m.id} className="px-4 py-3 flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-slate-900">
+                            {MUTATION_TYPE_LABELS[m.type]} · {loc?.code || m.locationId}
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+                            {m.actorName} ·{' '}
+                            {new Date(m.createdAt).toLocaleString('id-ID', {
+                              dateStyle: 'medium',
+                              timeStyle: 'short',
+                            })}
+                          </div>
+                          {m.notes && (
+                            <div className="text-[11px] text-slate-600 mt-1">{m.notes}</div>
+                          )}
                         </div>
-                        <div className="text-[11px] text-slate-500 mt-0.5 truncate">
-                          {m.actorName} ·{' '}
-                          {new Date(m.createdAt).toLocaleString('id-ID', {
-                            dateStyle: 'medium',
-                            timeStyle: 'short',
-                          })}
+                        <div className="text-right shrink-0">
+                          <div
+                            className={`font-mono tabular-nums text-xs font-semibold ${
+                              m.delta > 0
+                                ? 'text-emerald-700'
+                                : m.delta < 0
+                                  ? 'text-red-700'
+                                  : 'text-slate-600'
+                            }`}
+                          >
+                            {m.delta > 0 ? `+${m.delta}` : m.delta}
+                          </div>
+                          <div className="font-mono tabular-nums text-[11px] text-slate-500">
+                            Akhir: {m.qtyAfter}
+                          </div>
                         </div>
-                        {m.notes && (
-                          <div className="text-[11px] text-slate-600 mt-1">{m.notes}</div>
-                        )}
                       </div>
-                      <div className="text-right shrink-0">
-                        <div
-                          className={`font-mono tabular-nums text-xs font-semibold ${
-                            m.delta > 0
-                              ? 'text-emerald-700'
-                              : m.delta < 0
-                                ? 'text-red-700'
-                                : 'text-slate-600'
-                          }`}
-                        >
-                          {m.delta > 0 ? `+${m.delta}` : m.delta}
-                        </div>
-                        <div className="font-mono tabular-nums text-[11px] text-slate-500">
-                          Akhir: {m.qtyAfter}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

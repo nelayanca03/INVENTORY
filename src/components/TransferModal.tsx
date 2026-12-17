@@ -45,6 +45,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   const [kodeStok, setKodeStok] = useState(defaultKodeStok || '');
   const [searchQuery, setSearchQuery] = useState('');
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const submitLockRef = useRef(false);
 
   const [fromLocationId, setFromLocationId] = useState(allowedOriginLocations[0]?.id || '');
   const [toLocationId, setToLocationId] = useState(() => {
@@ -89,7 +90,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
     };
   }, [items, searchQuery]);
 
-  const parsedQty = qty.trim() ? Math.round(Number(qty)) : 0;
+  const parsedQty = /^\d+$/.test(qty.trim()) ? Number.parseInt(qty.trim(), 10) : 0;
   const isQtyExceedingStock = Boolean(selectedItem && parsedQty > 0 && parsedQty > fromQty);
   const isOriginEmpty = Boolean(selectedItem && fromQty <= 0);
   const blockedByStock =
@@ -132,6 +133,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current) return;
     setError(null);
     if (!selectedItem) {
       setError('Cari dan pilih barang (Kode Stok) yang akan ditransfer terlebih dahulu.');
@@ -141,8 +143,12 @@ export const TransferModal: React.FC<TransferModalProps> = ({
       setError('Pilih lokasi asal dan lokasi tujuan yang berbeda.');
       return;
     }
-    if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
-      setError('Jumlah transfer harus lebih dari 0.');
+    if (!Number.isInteger(parsedQty) || parsedQty <= 0 || parsedQty > SCHEMA_LIMITS.maxQty) {
+      setError('Jumlah transfer harus berupa bilangan bulat lebih dari 0.');
+      return;
+    }
+    if (toQty + parsedQty > SCHEMA_LIMITS.maxQty) {
+      setError('Stok di lokasi tujuan akan melebihi batas maksimum sistem.');
       return;
     }
     if (!allowInsufficientStockTransfer && parsedQty > fromQty) {
@@ -152,6 +158,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
       return;
     }
 
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       const res = await mutateOrQueue<{ transfer?: { transferCode: string } }>({
@@ -178,6 +185,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memproses transfer stok.');
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -426,13 +434,17 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                     Jumlah Transfer ({selectedItem?.unit || 'PCS'})
                   </label>
                   <input
-                    type="number"
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
                     required
-                    min={1}
-                    max={allowInsufficientStockTransfer ? SCHEMA_LIMITS.maxQty : Math.max(1, fromQty)}
                     disabled={!selectedItem}
                     value={qty}
-                    onChange={(e) => setQty(e.target.value)}
+                    onChange={(e) => {
+                      const digits = e.target.value.replace(/[^0-9]/g, '').slice(0, 8);
+                      setQty(digits);
+                    }}
+                    onWheel={(e) => e.currentTarget.blur()}
                     placeholder={
                       !selectedItem
                         ? 'Pilih barang dulu'

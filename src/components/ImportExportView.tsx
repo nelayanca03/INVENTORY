@@ -53,6 +53,7 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
   onOpenDeleteData,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const submitLockRef = useRef(false);
   const canImportMaster = profile.role !== 'branch_staff';
 
   const manageableLocations = useMemo(
@@ -102,7 +103,8 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
   };
 
   const handleRunImport = async () => {
-    if (validRowCount === 0) return;
+    if (submitLockRef.current || validRowCount === 0) return;
+    submitLockRef.current = true;
 
     setError(null);
     setImporting(true);
@@ -144,11 +146,14 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
         const locId = targetLocationId || manageableLocations[0]?.id;
         if (!locId) {
           setError('Pilih lokasi tujuan import.');
-          setImporting(false);
           return;
         }
 
-        const res = await mutateOrQueue<{ importedCount: number; skippedCount: number }>({
+        const res = await mutateOrQueue<{
+          importedCount: number;
+          skippedCount: number;
+          duplicateCount?: number;
+        }>({
           method: 'POST',
           endpoint: '/api/import',
           body: {
@@ -172,15 +177,20 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
         if (fileInputRef.current) fileInputRef.current.value = '';
 
         const locLabel = locationById.get(locId)?.code || locId;
+        const dupSuffix =
+          res.data?.duplicateCount && res.data.duplicateCount > 0
+            ? ` (${res.data.duplicateCount} baris duplikat dilewati)`
+            : '';
         onImportComplete(
           res.queuedOffline
             ? `${validRows.length} baris import (${locLabel}) disimpan ke antrean offline.`
-            : `${res.data?.importedCount ?? validRows.length} baris berhasil diimpor ke ${locLabel} berdasarkan Product Code.`
+            : `${res.data?.importedCount ?? validRows.length} baris berhasil diimpor ke ${locLabel} berdasarkan Product Code${dupSuffix}.`
         );
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal mengimpor data.');
     } finally {
+      submitLockRef.current = false;
       setImporting(false);
     }
   };
@@ -416,6 +426,15 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
                   </button>
                 </div>
               </div>
+
+              {invalidRowCount > 0 && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+                  <strong>Proteksi Anti-Dobel:</strong> Ditemukan{' '}
+                  <span className="font-mono font-semibold">{invalidRowCount}</span> baris
+                  bermasalah atau memiliki <strong>Kode Stok duplikat</strong> dalam file ini. Baris
+                  bertanda merah otomatis diblokir agar tidak menambah stok secara ganda.
+                </div>
+              )}
 
               <div className="border border-slate-200 rounded-lg overflow-x-auto max-h-80">
                 <table className="w-full text-left border-collapse text-xs">

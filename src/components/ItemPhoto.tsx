@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Package } from 'lucide-react';
 import { resolvePhotoUrl } from '../lib/photoCache';
+import { getDefaultCatalogPhotoUrl } from '../lib/catalogPhotos';
 
 interface ItemPhotoProps {
   photoUrl: string;
@@ -15,29 +16,30 @@ export const ItemPhoto: React.FC<ItemPhotoProps> = ({
   sku,
   className = 'w-12 h-12',
 }) => {
+  const effectivePhotoUrl = photoUrl || getDefaultCatalogPhotoUrl(sku) || '';
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(
-    photoUrl && !photoUrl.startsWith('local://') ? photoUrl : null
+    effectivePhotoUrl && !effectivePhotoUrl.startsWith('local://') ? effectivePhotoUrl : null
   );
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let active = true;
     setFailed(false);
-    if (!photoUrl) {
+    if (!effectivePhotoUrl) {
       setResolvedSrc(null);
       return;
     }
-    if (!photoUrl.startsWith('local://')) {
-      setResolvedSrc(photoUrl);
+    if (!effectivePhotoUrl.startsWith('local://')) {
+      setResolvedSrc(effectivePhotoUrl);
       return;
     }
-    resolvePhotoUrl(photoUrl).then((url) => {
+    resolvePhotoUrl(effectivePhotoUrl).then((url) => {
       if (active) setResolvedSrc(url);
     });
     return () => {
       active = false;
     };
-  }, [photoUrl]);
+  }, [effectivePhotoUrl]);
 
   if (!resolvedSrc || failed) {
     return (
@@ -59,6 +61,8 @@ export const ItemPhoto: React.FC<ItemPhotoProps> = ({
     <img
       src={resolvedSrc}
       alt={alt}
+      loading="lazy"
+      decoding="async"
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={`${className} object-cover bg-slate-100`}

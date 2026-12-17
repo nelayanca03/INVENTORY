@@ -34,6 +34,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
   onSaved,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const submitLockRef = useRef(false);
   const isStaffEditOnly = mode === 'edit' && profile.role === 'branch_staff';
 
   const [kodeStok, setKodeStok] = useState(initialItem?.kodeStok || '');
@@ -87,9 +88,13 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current) return;
     setError(null);
 
     const cleanCode = sanitizeKodeStok(kodeStok);
+    const parsedPrice = unitPrice.trim() ? Number.parseInt(unitPrice.trim(), 10) : 0;
+    const parsedMinStock = minStock.trim() ? Number.parseInt(minStock.trim(), 10) : 0;
+
     if (!isStaffEditOnly) {
       if (cleanCode.length < 2 || !SCHEMA_LIMITS.kodeStokPattern.test(cleanCode)) {
         setError('Kode Stok minimal 2 karakter (huruf kapital, angka, -, _, .).');
@@ -103,29 +108,50 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         setError('Nama Item minimal 2 karakter.');
         return;
       }
+      if (!Number.isInteger(parsedPrice) || parsedPrice < 0 || parsedPrice > 1_000_000_000_000) {
+        setError('Harga satuan harus berupa bilangan bulat >= 0.');
+        return;
+      }
+      if (
+        !Number.isInteger(parsedMinStock) ||
+        parsedMinStock < 0 ||
+        parsedMinStock > SCHEMA_LIMITS.maxQty
+      ) {
+        setError('Stok minimum harus berupa bilangan bulat >= 0.');
+        return;
+      }
     }
 
+    const validatedInitialStocks: { locationId: string; qty: number }[] = [];
+    if (mode === 'create') {
+      for (const loc of manageableLocations) {
+        const rawQty = (initialQtys[loc.id] ?? '').trim();
+        const parsedQty = rawQty === '' ? 0 : Number.parseInt(rawQty, 10);
+        if (!Number.isInteger(parsedQty) || parsedQty < 0 || parsedQty > SCHEMA_LIMITS.maxQty) {
+          setError(`Stok awal di ${loc.name} harus berupa bilangan bulat valid (>= 0).`);
+          return;
+        }
+        if (parsedQty > 0) {
+          validatedInitialStocks.push({ locationId: loc.id, qty: parsedQty });
+        }
+      }
+    }
+
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       if (mode === 'create') {
-        const initialStocks = manageableLocations
-          .map((loc) => ({
-            locationId: loc.id,
-            qty: Math.max(0, Math.round(Number(initialQtys[loc.id] || 0))),
-          }))
-          .filter((entry) => Number.isFinite(entry.qty) && entry.qty > 0);
-
         const payload = {
           kodeStok: cleanCode,
           name: name.trim(),
           category: category.trim() || 'GUDANG STOCK',
           subCategory: subCategory.trim() || category.trim() || 'GUDANG STOCK',
           unit: unit.trim() || 'PCS',
-          unitPrice: Math.max(0, Math.round(Number(unitPrice) || 0)),
-          minStock: Math.max(0, Math.round(Number(minStock) || 0)),
+          unitPrice: parsedPrice,
+          minStock: parsedMinStock,
           description: description.trim(),
           photoUrl: photoUrl.trim(),
-          initialStocks,
+          initialStocks: validatedInitialStocks,
         };
 
         const res = await mutateOrQueue({
@@ -164,8 +190,8 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
               category: category.trim() || 'GUDANG STOCK',
               subCategory: subCategory.trim() || category.trim() || 'GUDANG STOCK',
               unit: unit.trim() || 'PCS',
-              unitPrice: Math.max(0, Math.round(Number(unitPrice) || 0)),
-              minStock: Math.max(0, Math.round(Number(minStock) || 0)),
+              unitPrice: parsedPrice,
+              minStock: parsedMinStock,
               description: description.trim(),
               photoUrl: photoUrl.trim(),
             };
@@ -187,6 +213,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan data barang.');
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -415,11 +442,13 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                   @Harga (Rp)
                 </label>
                 <input
-                  type="number"
-                  min={0}
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
                   disabled={isStaffEditOnly}
                   value={unitPrice}
-                  onChange={(e) => setUnitPrice(e.target.value)}
+                  onChange={(e) => setUnitPrice(e.target.value.replace(/[^0-9]/g, '').slice(0, 12))}
+                  onWheel={(e) => e.currentTarget.blur()}
                   className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-200 rounded-lg disabled:bg-slate-50"
                 />
               </div>
@@ -430,11 +459,13 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                 Stok Minimum
               </label>
               <input
-                type="number"
-                min={0}
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
                 disabled={isStaffEditOnly}
                 value={minStock}
-                onChange={(e) => setMinStock(e.target.value)}
+                onChange={(e) => setMinStock(e.target.value.replace(/[^0-9]/g, '').slice(0, 8))}
+                onWheel={(e) => e.currentTarget.blur()}
                 className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-200 rounded-lg disabled:bg-slate-50"
               />
             </div>
@@ -473,13 +504,15 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                       <div className="text-[11px] font-mono text-slate-500">{loc.code}</div>
                     </div>
                     <input
-                      type="number"
-                      min={0}
-                      max={SCHEMA_LIMITS.maxQty}
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
                       value={initialQtys[loc.id] ?? '0'}
-                      onChange={(e) =>
-                        setInitialQtys((prev) => ({ ...prev, [loc.id]: e.target.value }))
-                      }
+                      onChange={(e) => {
+                        const digits = e.target.value.replace(/[^0-9]/g, '').slice(0, 8);
+                        setInitialQtys((prev) => ({ ...prev, [loc.id]: digits }));
+                      }}
+                      onWheel={(e) => e.currentTarget.blur()}
                       aria-label={`Stok awal ${loc.name}`}
                       className="w-24 px-2.5 py-1.5 text-sm font-mono tabular-nums text-right bg-white border border-slate-200 rounded-md"
                     />

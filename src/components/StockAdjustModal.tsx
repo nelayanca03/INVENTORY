@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { ArrowRight, X } from 'lucide-react';
 import {
   SCHEMA_LIMITS,
@@ -65,6 +65,7 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
       ? defaultLocationId
       : manageableLocations[0]?.id) || '';
 
+  const submitLockRef = useRef(false);
   const [locationId, setLocationId] = useState(initialLocId);
   const [mode, setMode] = useState<AdjustMode>('stock_in');
   const [amount, setAmount] = useState('');
@@ -76,23 +77,47 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
   const ledger = ledgerByKey.get(`${item.kodeStok}__${locationId}`);
   const currentSaldo = computeSaldoAkhir(ledger);
   const currentFisik = ledger?.fisik ?? 0;
-  const parsedAmount = Math.max(0, Math.round(Number(amount || 0)));
+  const parsedAmount = /^\d+$/.test(amount.trim()) ? Number.parseInt(amount.trim(), 10) : NaN;
+  const safeParsedAmount = Number.isFinite(parsedAmount) ? parsedAmount : 0;
 
   const projectedValue = useMemo(() => {
-    if (!amount) return mode === 'opname' ? currentFisik : currentSaldo;
-    if (mode === 'stock_in') return currentSaldo + parsedAmount;
-    if (mode === 'opname') return parsedAmount;
-    return currentSaldo - parsedAmount;
-  }, [amount, currentFisik, currentSaldo, mode, parsedAmount]);
+    if (!amount.trim()) return mode === 'opname' ? currentFisik : currentSaldo;
+    if (mode === 'stock_in') return currentSaldo + safeParsedAmount;
+    if (mode === 'opname') return safeParsedAmount;
+    return currentSaldo - safeParsedAmount;
+  }, [amount, currentFisik, currentSaldo, mode, safeParsedAmount]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current) return;
     setError(null);
     if (!locationId) {
       setError('Tidak ada lokasi cabang yang dapat diakses akun Anda.');
       return;
     }
+    if (!Number.isInteger(parsedAmount)) {
+      setError('Masukkan jumlah stok berupa bilangan bulat yang valid.');
+      return;
+    }
+    if (mode === 'opname') {
+      if (parsedAmount < 0 || parsedAmount > SCHEMA_LIMITS.maxQty) {
+        setError(`Jumlah fisik harus antara 0 hingga ${SCHEMA_LIMITS.maxQty.toLocaleString('id-ID')}.`);
+        return;
+      }
+    } else if (parsedAmount <= 0 || parsedAmount > SCHEMA_LIMITS.maxQty) {
+      setError(`Jumlah mutasi harus antara 1 hingga ${SCHEMA_LIMITS.maxQty.toLocaleString('id-ID')}.`);
+      return;
+    }
+    if (mode === 'stock_in' && currentSaldo + parsedAmount > SCHEMA_LIMITS.maxQty) {
+      setError('Total stok melebihi batas maksimum sistem.');
+      return;
+    }
+    if (mode !== 'stock_in' && mode !== 'opname' && currentSaldo - parsedAmount < 0) {
+      setError('Pengurangan melebihi saldo stok yang tersedia.');
+      return;
+    }
 
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       const res = await mutateOrQueue({
@@ -102,7 +127,7 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
           kodeStok: item.kodeStok,
           locationId,
           mode,
-          amount: Number(amount),
+          amount: parsedAmount,
           referenceCode: referenceCode.trim(),
           notes: notes.trim(),
         },
@@ -119,6 +144,7 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memperbarui stok.');
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -209,12 +235,16 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
                   : `Jumlah (${item.unit})`}
               </label>
               <input
-                type="number"
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
                 required
-                min={mode === 'opname' ? 0 : 1}
-                max={SCHEMA_LIMITS.maxQty}
                 value={amount}
-                onChange={(e) => setAmount(e.target.value)}
+                onChange={(e) => {
+                  const digits = e.target.value.replace(/[^0-9]/g, '').slice(0, 8);
+                  setAmount(digits);
+                }}
+                onWheel={(e) => e.currentTarget.blur()}
                 placeholder="0"
                 className="w-full px-3 py-2 text-base font-mono tabular-nums font-medium border border-slate-200 rounded-lg"
               />

@@ -35,7 +35,10 @@ import {
   listOfflineOps,
   loadCachedSnapshot,
   saveCachedSnapshot,
+  subscribeOfflineQueue,
+  type OfflineQueuedOp,
 } from './lib/offlineStore';
+import { applyPendingOpsToSnapshot } from './lib/offlineOptimistic';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { LoginScreen } from './components/LoginScreen';
 import { InventoryView } from './components/InventoryView';
@@ -57,13 +60,14 @@ const NAV_ITEMS: {
   id: ViewTab;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
+  adminOnly?: boolean;
 }[] = [
   { id: 'inventory', label: 'Daftar Inventory', icon: Package },
   { id: 'opname', label: 'Opname / Cek Stok', icon: ClipboardCheck },
   { id: 'master', label: 'Master Barang', icon: Layers },
   { id: 'transfers', label: 'Transfer Lokasi', icon: ArrowLeftRight },
-  { id: 'mutations', label: 'Laporan Mutasi', icon: ClipboardList },
-  { id: 'import_export', label: 'Import & Eksport', icon: FileSpreadsheet },
+  { id: 'mutations', label: 'Laporan Mutasi', icon: ClipboardList, adminOnly: true },
+  { id: 'import_export', label: 'Import & Eksport', icon: FileSpreadsheet, adminOnly: true },
   { id: 'branches', label: 'Cabang & Akun', icon: Building2 },
 ];
 
@@ -71,6 +75,7 @@ const EMPTY_SNAPSHOT: AppSnapshot = {
   seeded: false,
   periodLabel: "19 NOV - 11 DES '26",
   allowInsufficientStockTransfer: false,
+  hasCustomMasterDeletePassword: false,
   locations: [],
   items: [],
   stockLevels: [],
@@ -88,7 +93,7 @@ export default function App() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [snapshot, setSnapshot] = useState<AppSnapshot>(EMPTY_SNAPSHOT);
   const [dataLoading, setDataLoading] = useState(false);
-  const [pendingCount, setPendingCount] = useState(0);
+  const [pendingOps, setPendingOps] = useState<OfflineQueuedOp[]>([]);
 
   const [activeTab, setActiveTab] = useState<ViewTab>('inventory');
   const [importTargetPreset, setImportTargetPreset] = useState<'location' | 'master'>('location');
@@ -122,10 +127,17 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  const refreshPendingCount = useCallback(async () => {
+  const refreshPendingOps = useCallback(async () => {
     const ops = await listOfflineOps();
-    setPendingCount(ops.length);
+    setPendingOps(ops);
   }, []);
+
+  useEffect(() => {
+    void refreshPendingOps();
+    return subscribeOfflineQueue(() => {
+      void refreshPendingOps();
+    });
+  }, [refreshPendingOps]);
 
   const refreshSnapshot = useCallback(
     async (silent = false) => {
@@ -134,13 +146,13 @@ export default function App() {
         if (isOfflineNow()) {
           const cached = await loadCachedSnapshot();
           if (cached) setSnapshot(cached);
-          await refreshPendingCount();
+          await refreshPendingOps();
           return;
         }
         const data = await fetchSnapshot();
         setSnapshot(data);
         await saveCachedSnapshot(data);
-        await refreshPendingCount();
+        await refreshPendingOps();
       } catch (err) {
         const cached = await loadCachedSnapshot();
         if (cached) {
@@ -152,7 +164,7 @@ export default function App() {
         if (!silent) setDataLoading(false);
       }
     },
-    [refreshPendingCount, showToast]
+    [refreshPendingOps, showToast]
   );
 
   // Sync queued offline actions automatically whenever connectivity is restored
@@ -163,17 +175,18 @@ export default function App() {
       if (!active) return;
       if (syncedCount > 0) {
         showToast(
-          `${syncedCount} perubahan offline berhasil disinkronkan ke server.${
+          `${syncedCount} perubahan offline berhasil disinkronkan ke server online.${
             failedCount > 0 ? ` (${failedCount} dilewati)` : ''
           }`
         );
       }
+      await refreshPendingOps();
       await refreshSnapshot(true);
     });
     return () => {
       active = false;
     };
-  }, [profile, isBrowserOnline, isManualOffline, refreshSnapshot, showToast]);
+  }, [profile, isBrowserOnline, isManualOffline, refreshPendingOps, refreshSnapshot, showToast]);
 
   // Initial load + real-time SSE sync after login
   useEffect(() => {
@@ -185,43 +198,56 @@ export default function App() {
     return unsubscribe;
   }, [profile, refreshSnapshot]);
 
+  // Project any pending offline operations optimistically onto the UI snapshot
+  // without touching the online server until connectivity returns
+  const displaySnapshot = useMemo(
+    () => applyPendingOpsToSnapshot(snapshot, pendingOps, profile),
+    [snapshot, pendingOps, profile]
+  );
+
   const ledgerByKey = useMemo(() => {
     const map = new Map<string, StockLedger>();
-    for (const sl of snapshot.stockLevels) {
+    for (const sl of displaySnapshot.stockLevels) {
       map.set(`${sl.kodeStok}__${sl.locationId}`, sl);
     }
     return map;
-  }, [snapshot.stockLevels]);
+  }, [displaySnapshot.stockLevels]);
 
   const existingCodes = useMemo(
-    () => new Set(snapshot.items.map((i) => i.kodeStok.toUpperCase())),
-    [snapshot.items]
+    () => new Set(displaySnapshot.items.map((i) => i.kodeStok.toUpperCase())),
+    [displaySnapshot.items]
   );
 
   const detailItem = useMemo(
-    () => (detailKodeStok ? snapshot.items.find((i) => i.kodeStok === detailKodeStok) || null : null),
-    [detailKodeStok, snapshot.items]
+    () =>
+      detailKodeStok
+        ? displaySnapshot.items.find((i) => i.kodeStok === detailKodeStok) || null
+        : null,
+    [detailKodeStok, displaySnapshot.items]
   );
 
   const assignedBranchName = useMemo(() => {
     if (!profile) return '';
     if (profile.role === 'central_admin') return 'Semua Cabang';
-    const found = snapshot.locations.find((l) => l.id === profile.branchId);
+    const found = displaySnapshot.locations.find((l) => l.id === profile.branchId);
     return found ? `${found.code} — ${found.name}` : profile.branchId || 'Cabang';
-  }, [profile, snapshot.locations]);
+  }, [profile, displaySnapshot.locations]);
 
   const handleToggleOfflineMode = async () => {
     const nextOffline = !isManualOffline;
     setManualOfflineState(nextOffline);
     setIsManualOffline(nextOffline);
     if (nextOffline) {
-      showToast('Mode Offline aktif. Perubahan akan disimpan di antrean lokal hingga online kembali.');
+      showToast(
+        'Mode Offline aktif. Perubahan langsung tampil di UI lokal dan baru dikirim saat online kembali.'
+      );
     } else {
       const { syncedCount } = await flushOfflineQueue();
+      await refreshPendingOps();
       await refreshSnapshot(true);
       showToast(
         syncedCount > 0
-          ? `Online kembali — ${syncedCount} perubahan offline berhasil disinkronkan.`
+          ? `Online kembali — ${syncedCount} perubahan offline berhasil disinkronkan ke server.`
           : 'Terhubung kembali ke server.'
       );
     }
@@ -253,26 +279,33 @@ export default function App() {
     setSnapshot(EMPTY_SNAPSHOT);
   };
 
-  const handleMutationDone = async (message: string, optimisticItem?: InventoryItem) => {
+  const handleMutationDone = async (message: string, _optimisticItem?: InventoryItem) => {
     showToast(message);
-    if (optimisticItem && isOfflineNow()) {
-      setSnapshot((prev) => {
-        const next = { ...prev, items: [...prev.items, optimisticItem] };
-        void saveCachedSnapshot(next);
-        return next;
-      });
-    }
-    await refreshPendingCount();
+    await refreshPendingOps();
     if (!isOfflineNow()) {
       await refreshSnapshot(true);
     }
   };
 
+  const isCentralAdmin = profile?.role === 'central_admin';
+
+  useEffect(() => {
+    if (profile && !isCentralAdmin && (activeTab === 'mutations' || activeTab === 'import_export')) {
+      setActiveTab('inventory');
+    }
+  }, [profile, isCentralAdmin, activeTab]);
+
   if (!profile) {
     return <LoginScreen onAuthenticated={(user) => setProfile(user)} />;
   }
 
-  const currentTabMeta = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
+  const visibleNavItems = NAV_ITEMS.filter((item) => !item.adminOnly || isCentralAdmin);
+  const effectiveActiveTab: ViewTab =
+    !isCentralAdmin && (activeTab === 'mutations' || activeTab === 'import_export')
+      ? 'inventory'
+      : activeTab;
+  const currentTabMeta =
+    visibleNavItems.find((n) => n.id === effectiveActiveTab) || visibleNavItems[0];
   const isEffectivelyOffline = !isBrowserOnline || isManualOffline;
 
   const sidebarContent = (
@@ -292,9 +325,9 @@ export default function App() {
       </div>
 
       <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-        {NAV_ITEMS.map((item) => {
+        {visibleNavItems.map((item) => {
           const Icon = item.icon;
-          const active = activeTab === item.id;
+          const active = effectiveActiveTab === item.id;
           return (
             <button
               key={item.id}
@@ -429,12 +462,12 @@ export default function App() {
         )}
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
-          {activeTab === 'inventory' && (
+          {effectiveActiveTab === 'inventory' && (
             <InventoryView
-              items={snapshot.items}
-              locations={snapshot.locations}
+              items={displaySnapshot.items}
+              locations={displaySnapshot.locations}
               ledgerByKey={ledgerByKey}
-              opnameSessions={snapshot.opnameSessions || []}
+              opnameSessions={displaySnapshot.opnameSessions || []}
               profile={profile}
               loading={dataLoading}
               seeding={seeding}
@@ -452,13 +485,13 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'opname' && (
+          {effectiveActiveTab === 'opname' && (
             <OpnameCheckView
-              items={snapshot.items}
-              locations={snapshot.locations}
+              items={displaySnapshot.items}
+              locations={displaySnapshot.locations}
               ledgerByKey={ledgerByKey}
-              opnameSessions={snapshot.opnameSessions || []}
-              opnameLogs={snapshot.opnameLogs || []}
+              opnameSessions={displaySnapshot.opnameSessions || []}
+              opnameLogs={displaySnapshot.opnameLogs || []}
               profile={profile}
               initialLocationId={opnamePreset.locationId}
               initialDate={opnamePreset.checkDate}
@@ -467,10 +500,10 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'master' && (
+          {effectiveActiveTab === 'master' && (
             <MasterCatalogView
-              items={snapshot.items}
-              locations={snapshot.locations}
+              items={displaySnapshot.items}
+              locations={displaySnapshot.locations}
               ledgerByKey={ledgerByKey}
               profile={profile}
               loading={dataLoading}
@@ -484,18 +517,19 @@ export default function App() {
               onOpenDeleteData={() => setDeleteModal({})}
               onOpenDeleteItem={(item) => setDeleteModal({ targetItem: item })}
               onOpenImportMaster={() => {
+                if (!isCentralAdmin) return;
                 setImportTargetPreset('master');
                 setActiveTab('import_export');
               }}
             />
           )}
 
-          {activeTab === 'transfers' && (
+          {effectiveActiveTab === 'transfers' && (
             <TransfersView
-              transfers={snapshot.transfers}
-              locations={snapshot.locations}
+              transfers={displaySnapshot.transfers}
+              locations={displaySnapshot.locations}
               profile={profile}
-              allowInsufficientStockTransfer={Boolean(snapshot.allowInsufficientStockTransfer)}
+              allowInsufficientStockTransfer={Boolean(displaySnapshot.allowInsufficientStockTransfer)}
               onToggleInsufficientStock={async (next) => {
                 const res = await mutateOrQueue({
                   method: 'PATCH',
@@ -507,7 +541,7 @@ export default function App() {
                 });
                 await handleMutationDone(
                   res.queuedOffline
-                    ? 'Perubahan kebijakan transfer masuk antrean offline.'
+                    ? 'Perubahan kebijakan transfer tampil lokal & akan tersinkron saat online.'
                     : next
                       ? 'Mode transfer saat stok tidak cukup DIAKTIFKAN.'
                       : 'Mode transfer saat stok tidak cukup DINONAKTIFKAN (wajib stok cukup).'
@@ -517,22 +551,22 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'mutations' && (
+          {effectiveActiveTab === 'mutations' && isCentralAdmin && (
             <MutationsView
-              mutations={snapshot.mutations}
-              locations={snapshot.locations}
+              mutations={displaySnapshot.mutations}
+              locations={displaySnapshot.locations}
               profile={profile}
               onCleared={(msg) => void handleMutationDone(msg)}
             />
           )}
 
-          {activeTab === 'import_export' && (
+          {effectiveActiveTab === 'import_export' && isCentralAdmin && (
             <ImportExportView
-              items={snapshot.items}
-              locations={snapshot.locations}
+              items={displaySnapshot.items}
+              locations={displaySnapshot.locations}
               ledgerByKey={ledgerByKey}
-              mutations={snapshot.mutations}
-              transfers={snapshot.transfers}
+              mutations={displaySnapshot.mutations}
+              transfers={displaySnapshot.transfers}
               profile={profile}
               defaultImportTarget={importTargetPreset}
               onImportComplete={(msg) => void handleMutationDone(msg)}
@@ -540,13 +574,14 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'branches' && (
+          {effectiveActiveTab === 'branches' && (
             <BranchesAccessView
-              locations={snapshot.locations}
-              users={snapshot.users}
-              stockLevels={snapshot.stockLevels}
-              periodLabel={snapshot.periodLabel}
-              allowInsufficientStockTransfer={Boolean(snapshot.allowInsufficientStockTransfer)}
+              locations={displaySnapshot.locations}
+              users={displaySnapshot.users}
+              stockLevels={displaySnapshot.stockLevels}
+              periodLabel={displaySnapshot.periodLabel}
+              allowInsufficientStockTransfer={Boolean(displaySnapshot.allowInsufficientStockTransfer)}
+              hasCustomMasterDeletePassword={Boolean(displaySnapshot.hasCustomMasterDeletePassword)}
               profile={profile}
               onToggleInsufficientStock={async (next) => {
                 const res = await mutateOrQueue({
@@ -559,7 +594,7 @@ export default function App() {
                 });
                 await handleMutationDone(
                   res.queuedOffline
-                    ? 'Perubahan kebijakan transfer masuk antrean offline.'
+                    ? 'Perubahan kebijakan transfer tampil lokal & akan tersinkron saat online.'
                     : next
                       ? 'Mode transfer saat stok tidak cukup DIAKTIFKAN.'
                       : 'Mode transfer saat stok tidak cukup DINONAKTIFKAN (wajib stok cukup).'
@@ -575,7 +610,7 @@ export default function App() {
         <ItemFormModal
           mode={itemModal.mode}
           initialItem={itemModal.item}
-          locations={snapshot.locations}
+          locations={displaySnapshot.locations}
           existingCodes={existingCodes}
           profile={profile}
           onClose={() => setItemModal(null)}
@@ -586,7 +621,7 @@ export default function App() {
       {adjustModal && (
         <StockAdjustModal
           item={adjustModal.item}
-          locations={snapshot.locations}
+          locations={displaySnapshot.locations}
           defaultLocationId={adjustModal.locationId}
           ledgerByKey={ledgerByKey}
           profile={profile}
@@ -597,12 +632,12 @@ export default function App() {
 
       {transferModalCode !== undefined && (
         <TransferModal
-          items={snapshot.items}
-          locations={snapshot.locations}
+          items={displaySnapshot.items}
+          locations={displaySnapshot.locations}
           defaultKodeStok={transferModalCode || undefined}
           ledgerByKey={ledgerByKey}
           profile={profile}
-          allowInsufficientStockTransfer={Boolean(snapshot.allowInsufficientStockTransfer)}
+          allowInsufficientStockTransfer={Boolean(displaySnapshot.allowInsufficientStockTransfer)}
           onToggleInsufficientStock={async (next) => {
             const res = await mutateOrQueue({
               method: 'PATCH',
@@ -614,7 +649,7 @@ export default function App() {
             });
             await handleMutationDone(
               res.queuedOffline
-                ? 'Perubahan kebijakan transfer masuk antrean offline.'
+                ? 'Perubahan kebijakan transfer tampil lokal & akan tersinkron saat online.'
                 : next
                   ? 'Mode transfer saat stok tidak cukup DIAKTIFKAN.'
                   : 'Mode transfer saat stok tidak cukup DINONAKTIFKAN (wajib stok cukup).'
@@ -628,9 +663,9 @@ export default function App() {
       {detailItem && (
         <ItemDetailDrawer
           item={detailItem}
-          locations={snapshot.locations}
+          locations={displaySnapshot.locations}
           ledgerByKey={ledgerByKey}
-          mutations={snapshot.mutations}
+          mutations={displaySnapshot.mutations}
           profile={profile}
           onClose={() => setDetailKodeStok(null)}
           onEditItem={(item) => {
@@ -646,10 +681,11 @@ export default function App() {
         <DeleteDataModal
           targetItem={deleteModal.targetItem}
           defaultLocationId={deleteModal.defaultLocationId}
-          locations={snapshot.locations}
-          items={snapshot.items}
-          stockLevels={snapshot.stockLevels}
-          opnameSessions={snapshot.opnameSessions || []}
+          locations={displaySnapshot.locations}
+          items={displaySnapshot.items}
+          stockLevels={displaySnapshot.stockLevels}
+          opnameSessions={displaySnapshot.opnameSessions || []}
+          hasCustomMasterDeletePassword={Boolean(displaySnapshot.hasCustomMasterDeletePassword)}
           profile={profile}
           onClose={() => setDeleteModal(null)}
           onDeleted={(msg) => void handleMutationDone(msg)}
@@ -659,7 +695,7 @@ export default function App() {
       <OfflineIndicator
         isBrowserOnline={isBrowserOnline}
         isManualOffline={isManualOffline}
-        hasPendingWrites={pendingCount > 0}
+        pendingOps={pendingOps}
         onReconnect={() => void handleToggleOfflineMode()}
       />
     </div>

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { AlertTriangle, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Eye, EyeOff, Lock, Trash2, X } from 'lucide-react';
 import type {
   InventoryItem,
   LocationDoc,
@@ -7,7 +7,7 @@ import type {
   StockLedger,
   UserProfile,
 } from '../types';
-import { mutateOrQueue } from '../lib/apiClient';
+import { formatErrorMessage, sendAuthenticatedMutation } from '../lib/apiClient';
 import { ItemPhoto } from './ItemPhoto';
 
 interface DeleteDataModalProps {
@@ -18,6 +18,7 @@ interface DeleteDataModalProps {
   items: InventoryItem[];
   stockLevels: StockLedger[];
   opnameSessions: OpnameSession[];
+  hasCustomMasterDeletePassword?: boolean;
   profile: UserProfile;
   onClose: () => void;
   onDeleted: (message: string) => void;
@@ -30,6 +31,7 @@ export const DeleteDataModal: React.FC<DeleteDataModalProps> = ({
   items,
   stockLevels,
   opnameSessions,
+  hasCustomMasterDeletePassword = false,
   profile,
   onClose,
   onDeleted,
@@ -54,6 +56,8 @@ export const DeleteDataModal: React.FC<DeleteDataModalProps> = ({
   });
   const [cleanOrphanItems, setCleanOrphanItems] = useState(true);
   const [includeHistory, setIncludeHistory] = useState(false);
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -102,28 +106,36 @@ export const DeleteDataModal: React.FC<DeleteDataModalProps> = ({
       return;
     }
 
+    if (!confirmPassword) {
+      setError(
+        hasCustomMasterDeletePassword
+          ? 'Masukkan Password Hapus Master Data terlebih dahulu.'
+          : 'Masukkan password akun Anda untuk mengonfirmasi penghapusan.'
+      );
+      return;
+    }
+
     setSubmitting(true);
     try {
       if (targetItem) {
-        const res = await mutateOrQueue<{ removedFromMaster: boolean }>({
+        const data = await sendAuthenticatedMutation<{ removedFromMaster: boolean }>({
           method: 'POST',
           endpoint: `/api/items/${encodeURIComponent(targetItem.kodeStok)}/delete`,
           body: {
             scope,
             locationIds: scope === 'locations' ? selectedLocIds : [],
             cleanIfOrphan: cleanOrphanItems,
+            password: confirmPassword,
           },
-          label: `Hapus item ${targetItem.kodeStok}`,
         });
 
-        const msg = res.queuedOffline
-          ? `Penghapusan ${targetItem.kodeStok} disimpan ke antrean offline.`
-          : scope === 'all' || res.data?.removedFromMaster
+        const msg =
+          scope === 'all' || data?.removedFromMaster
             ? `Barang ${targetItem.kodeStok} berhasil dihapus dari lokasi terpilih & Master.`
             : `Stok ${targetItem.kodeStok} berhasil dihapus dari ${selectedLocIds.length} lokasi terpilih (data di lokasi lain tetap aman).`;
         onDeleted(msg);
       } else {
-        const res = await mutateOrQueue<{
+        const data = await sendAuthenticatedMutation<{
           deletedItemCount: number;
           deletedStockCount: number;
           deletedOpnameCount: number;
@@ -135,8 +147,8 @@ export const DeleteDataModal: React.FC<DeleteDataModalProps> = ({
             locationIds: scope === 'locations' ? selectedLocIds : [],
             cleanOrphanItems,
             includeHistory,
+            password: confirmPassword,
           },
-          label: scope === 'all' ? 'Hapus semua data inventory' : 'Hapus data lokasi terpilih',
         });
 
         const locNames = locations
@@ -144,20 +156,19 @@ export const DeleteDataModal: React.FC<DeleteDataModalProps> = ({
           .map((l) => l.code)
           .join(', ');
 
-        const msg = res.queuedOffline
-          ? 'Permintaan hapus data disimpan ke antrean offline.'
-          : scope === 'all'
-            ? `Seluruh data inventory (${res.data?.deletedItemCount ?? 0} barang, ${res.data?.deletedStockCount ?? 0} catatan stok) berhasil dihapus.`
-            : `Data lokasi ${locNames} berhasil dihapus (${res.data?.deletedStockCount ?? 0} stok, ${res.data?.deletedOpnameCount ?? 0} opname${
-                (res.data?.deletedItemCount ?? 0) > 0
-                  ? `, ${res.data?.deletedItemCount} barang unik dibersihkan dari Master`
+        const msg =
+          scope === 'all'
+            ? `Seluruh data inventory (${data?.deletedItemCount ?? 0} barang, ${data?.deletedStockCount ?? 0} catatan stok) berhasil dihapus.`
+            : `Data lokasi ${locNames} berhasil dihapus (${data?.deletedStockCount ?? 0} stok, ${data?.deletedOpnameCount ?? 0} opname${
+                (data?.deletedItemCount ?? 0) > 0
+                  ? `, ${data?.deletedItemCount} barang unik dibersihkan dari Master`
                   : ''
               }).`;
         onDeleted(msg);
       }
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal menghapus data.');
+      setError(formatErrorMessage(err, 'Gagal menghapus data.'));
     } finally {
       setSubmitting(false);
     }
@@ -362,21 +373,67 @@ export const DeleteDataModal: React.FC<DeleteDataModalProps> = ({
             )}
           </div>
 
+          {/* Required Master Data Delete Password Verification */}
+          <div className="pt-3 border-t border-slate-200 space-y-2">
+            <label
+              htmlFor="master-delete-password"
+              className="flex items-center gap-1.5 text-xs font-semibold text-slate-900"
+            >
+              <Lock className="w-3.5 h-3.5 text-red-600" />
+              {hasCustomMasterDeletePassword
+                ? 'Password Hapus Master Data *'
+                : 'Password Konfirmasi Hapus *'}
+            </label>
+            <p className="text-[11px] text-slate-500">
+              {hasCustomMasterDeletePassword
+                ? 'Masukkan Password Hapus Master Data yang diatur Admin Pusat untuk melanjutkan.'
+                : 'Masukkan password login akun Anda untuk mencegah penghapusan Master Data yang tidak disengaja.'}
+            </p>
+            <div className="relative">
+              <input
+                id="master-delete-password"
+                type={showPassword ? 'text' : 'password'}
+                required
+                autoComplete="current-password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder={
+                  hasCustomMasterDeletePassword
+                    ? 'Masukkan password khusus hapus Master...'
+                    : 'Masukkan password akun Anda...'
+                }
+                className="w-full pl-3 pr-10 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-red-500 focus:ring-2 focus:ring-red-500/15"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((v) => !v)}
+                aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
           <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-200">
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+              className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
             >
               Batal
             </button>
             <button
               type="submit"
-              disabled={submitting || (scope === 'locations' && selectedLocIds.length === 0)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg"
+              disabled={
+                submitting ||
+                !confirmPassword ||
+                (scope === 'locations' && selectedLocIds.length === 0)
+              }
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg cursor-pointer"
             >
               <Trash2 className="w-4 h-4" />
-              {submitting ? 'Menghapus...' : 'Hapus Data Terpilih'}
+              {submitting ? 'Memverifikasi & Menghapus...' : 'Hapus Data Terpilih'}
             </button>
           </div>
         </form>

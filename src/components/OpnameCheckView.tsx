@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
+  CloudOff,
   Filter,
   History,
   LayoutGrid,
@@ -24,6 +25,7 @@ import {
 } from 'lucide-react';
 import {
   SCHEMA_LIMITS,
+  formatSyncDelay,
   type InventoryItem,
   type LocationDoc,
   type OpnameLogAction,
@@ -32,7 +34,7 @@ import {
   type StockLedger,
   type UserProfile,
 } from '../types';
-import { formatErrorMessage, isOfflineNow, mutateOrQueue } from '../lib/apiClient';
+import { formatErrorMessage, mutateOrQueue } from '../lib/apiClient';
 import { ItemPhoto } from './ItemPhoto';
 import { DateRangePicker, getTodayIso, type DateRangeValue } from './DateRangePicker';
 
@@ -176,6 +178,10 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 }) => {
   const isAdmin = profile.role === 'central_admin';
   const gridTopRef = useRef<HTMLDivElement | null>(null);
+  const lastHydratedKeyRef = useRef<string>('');
+  const hasHydratedSessionRef = useRef<boolean>(false);
+  const saveItemLockRef = useRef<boolean>(false);
+  const finishLockRef = useRef<boolean>(false);
 
   const activeLocations = useMemo(() => locations.filter((l) => l.active), [locations]);
 
@@ -298,10 +304,52 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   const [logSearch, setLogSearch] = useState('');
   const [logLocFilter, setLogLocFilter] = useState('all');
   const [logActionFilter, setLogActionFilter] = useState<'all' | OpnameLogAction>('all');
+  const [logSourceFilter, setLogSourceFilter] = useState<'all' | 'offline' | 'online'>('all');
   const [logDateRange, setLogDateRange] = useState<DateRangeValue>({ start: '', end: '' });
 
-  // Hydrate draft or saved session when location/date changes
+  const activeEditRef = useRef<ActiveItemEdit | null>(null);
+  activeEditRef.current = activeEdit;
+
+  // Hydrate draft or saved session ONLY when location/date changes (or initial session arrives
+  // before any user edits), so background SSE syncs never wipe an in-progress edit or tallies.
   useEffect(() => {
+    const scopeKey = effectiveLocationId ? `${effectiveLocationId}__${checkDate}` : '';
+    const isScopeChanged = lastHydratedKeyRef.current !== scopeKey;
+
+    if (!isScopeChanged) {
+      if (
+        !hasHydratedSessionRef.current &&
+        effectiveLocationId &&
+        existingSavedSession &&
+        !activeEditRef.current
+      ) {
+        const stored = loadDraft(effectiveLocationId, checkDate);
+        if (!stored || Object.keys(stored.tallies).length === 0) {
+          const hydrated: Record<string, ItemTallyState> = {};
+          for (const entry of existingSavedSession.entries) {
+            hydrated[entry.kodeStok] = {
+              fisikAwal: entry.fisikAwal,
+              steps: [
+                {
+                  id: makeStepId(),
+                  delta: entry.fisikSesudah,
+                  spot: 'Tersimpan',
+                  ts: Date.now(),
+                },
+              ],
+            };
+          }
+          setTallies(hydrated);
+          setSessionNotes(existingSavedSession.notes || '');
+          hasHydratedSessionRef.current = true;
+        }
+      }
+      return;
+    }
+
+    lastHydratedKeyRef.current = scopeKey;
+    hasHydratedSessionRef.current = false;
+
     setError(null);
     setConfirmReset(false);
     setLastActionBanner(null);
@@ -321,6 +369,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       setTallies(stored.tallies);
       setSessionNotes(stored.sessionNotes || '');
       setDraftRestored(true);
+      hasHydratedSessionRef.current = true;
       return;
     }
 
@@ -342,6 +391,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       }
       setTallies(hydrated);
       setSessionNotes(existingSavedSession.notes || '');
+      hasHydratedSessionRef.current = true;
     } else {
       setTallies({});
       setSessionNotes('');
@@ -395,10 +445,10 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     totalAfter: number;
     spot: string;
     notes: string;
-  }) => {
-    if (!effectiveLocationId || isOfflineNow()) return;
+  }): Promise<boolean> => {
+    if (!effectiveLocationId) return false;
     try {
-      await mutateOrQueue({
+      const res = await mutateOrQueue({
         method: 'POST',
         endpoint: '/api/opname/log',
         body: {
@@ -414,8 +464,10 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
         },
         label: `Simpan Cek ${params.kodeStok}`,
       });
+      return Boolean(res.queuedOffline);
     } catch {
       // Non-blocking audit log so user can continue counting
+      return false;
     }
   };
 
@@ -525,10 +577,10 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
   const handleCardCustomApply = (kodeStok: string, mode: 'add' | 'subtract') => {
     if (!guardActiveEdit(kodeStok)) return;
-    const raw = cardQtyInput[kodeStok] ?? '';
-    const parsed = Math.round(Number(raw));
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      setError('Masukkan jumlah minimal 1 terlebih dahulu.');
+    const raw = (cardQtyInput[kodeStok] ?? '').trim();
+    const parsed = /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : NaN;
+    if (!Number.isInteger(parsed) || parsed <= 0 || parsed > SCHEMA_LIMITS.maxQty) {
+      setError('Masukkan jumlah bilangan bulat minimal 1 terlebih dahulu.');
       return;
     }
     applyStep(kodeStok, mode, parsed);
@@ -536,7 +588,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   };
 
   const handleSaveActiveItem = async () => {
-    if (!activeEdit || savingItem) return;
+    if (!activeEdit || savingItem || saveItemLockRef.current) return;
+    saveItemLockRef.current = true;
     const { kodeStok, prevTally, totalBefore } = activeEdit;
     const current = tallies[kodeStok] || null;
     const item = itemByCode.get(kodeStok);
@@ -553,8 +606,9 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
     setSavingItem(true);
     try {
+      let queuedOffline = false;
       if (netDelta !== 0 || (!prevTally && Boolean(current))) {
-        await recordSavedItemAuditLog({
+        queuedOffline = await recordSavedItemAuditLog({
           kodeStok,
           action: netDelta < 0 ? 'subtract' : 'add',
           delta: netDelta,
@@ -574,9 +628,12 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
           ? `+${netDelta.toLocaleString('id-ID')}`
           : netDelta.toLocaleString('id-ID');
       setLastActionBanner(
-        `Tersimpan: ${kodeStok} — ${item?.name || ''} · Hasil cek: ${totalAfter.toLocaleString('id-ID')} ${item?.unit || 'PCS'} (${deltaText}) · Silakan lanjut ke barang berikutnya.`
+        queuedOffline
+          ? `Tersimpan lokal (Offline): ${kodeStok} — ${item?.name || ''} · Hasil cek: ${totalAfter.toLocaleString('id-ID')} ${item?.unit || 'PCS'} (${deltaText}) · Log akan dikirim otomatis saat online.`
+          : `Tersimpan: ${kodeStok} — ${item?.name || ''} · Hasil cek: ${totalAfter.toLocaleString('id-ID')} ${item?.unit || 'PCS'} (${deltaText}) · Silakan lanjut ke barang berikutnya.`
       );
     } finally {
+      saveItemLockRef.current = false;
       setSavingItem(false);
     }
   };
@@ -837,6 +894,11 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     return map;
   }, [allowedLocations, uniqueItems, ledgerByKey, checkDate, opnameSessions]);
 
+  const offlineLogsCount = useMemo(
+    () => opnameLogs.filter((lg) => Boolean(lg.syncedFromOffline)).length,
+    [opnameLogs]
+  );
+
   // Filtered Admin Opname Logs
   const filteredLogs = useMemo(() => {
     const q = logSearch.trim().toLowerCase();
@@ -846,6 +908,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     return opnameLogs.filter((lg) => {
       if (logLocFilter !== 'all' && lg.locationId !== logLocFilter) return false;
       if (logActionFilter !== 'all' && lg.action !== logActionFilter) return false;
+      if (logSourceFilter === 'offline' && !lg.syncedFromOffline) return false;
+      if (logSourceFilter === 'online' && lg.syncedFromOffline) return false;
       if (fromTs || toTs) {
         const ts = new Date(lg.createdAt).getTime();
         if (fromTs && ts < fromTs) return false;
@@ -864,7 +928,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       }
       return true;
     });
-  }, [opnameLogs, logLocFilter, logActionFilter, logDateRange, logSearch]);
+  }, [opnameLogs, logLocFilter, logActionFilter, logSourceFilter, logDateRange, logSearch]);
 
   const handleSelectLocation = (locId: string) => {
     if (effectiveLocationId && locId !== effectiveLocationId && !guardActiveEdit()) return;
@@ -911,8 +975,13 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   };
 
   const handleConfirmFinishOpname = async () => {
+    if (finishLockRef.current || saving) return;
     if (!effectiveLocationId || !selectedLocation) {
       setError('Pilih lokasi pengecekan terlebih dahulu.');
+      return;
+    }
+    if (activeEdit) {
+      setError(`Simpan perubahan pada ${activeEdit.kodeStok} terlebih dahulu sebelum menyelesaikan opname.`);
       return;
     }
     if (checkedCodes.length === 0) {
@@ -920,6 +989,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       return;
     }
 
+    finishLockRef.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -979,6 +1049,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     } catch (err) {
       setError(formatErrorMessage(err, 'Gagal menyelesaikan opname.'));
     } finally {
+      finishLockRef.current = false;
       setSaving(false);
     }
   };
@@ -1022,6 +1093,12 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                 >
                   <History className="w-3.5 h-3.5 text-blue-600" />
                   Log Opname Admin ({opnameLogs.length})
+                  {offlineLogsCount > 0 && (
+                    <span className="ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                      <CloudOff className="w-2.5 h-2.5" />
+                      {offlineLogsCount}
+                    </span>
+                  )}
                 </button>
               </div>
             ) : (
@@ -1102,7 +1179,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       {subView === 'logs' && isAdmin ? (
         <div className="space-y-4">
           <div className="bg-white border border-slate-200 rounded-xl p-4">
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-[1fr_auto_auto_auto] gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-[1fr_auto_auto_auto_auto] gap-3">
               <div className="relative">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
@@ -1138,6 +1215,21 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                 <option value="add">Tambah (+)</option>
                 <option value="subtract">Kurangi (-)</option>
                 <option value="save_opname">Opname Selesai</option>
+              </select>
+
+              <select
+                value={logSourceFilter}
+                onChange={(e) => setLogSourceFilter(e.target.value as 'all' | 'offline' | 'online')}
+                aria-label="Filter sumber input log opname"
+                className={`px-3 py-2 text-xs font-medium border rounded-lg ${
+                  logSourceFilter === 'offline'
+                    ? 'bg-amber-50 border-amber-300 text-amber-900'
+                    : 'bg-white border-slate-200 text-slate-700'
+                }`}
+              >
+                <option value="all">Semua Sumber</option>
+                <option value="offline">Input Offline / Telat ({offlineLogsCount})</option>
+                <option value="online">Input Online Langsung</option>
               </select>
 
               <DateRangePicker
@@ -1179,12 +1271,48 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {filteredLogs.map((lg) => (
-                      <tr key={lg.id} className="hover:bg-slate-50/70 transition-colors">
+                      <tr
+                        key={lg.id}
+                        className={
+                          lg.syncedFromOffline
+                            ? 'bg-amber-50/40 hover:bg-amber-50/70 transition-colors'
+                            : 'hover:bg-slate-50/70 transition-colors'
+                        }
+                      >
                         <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                          {new Date(lg.createdAt).toLocaleString('id-ID', {
-                            dateStyle: 'short',
-                            timeStyle: 'short',
-                          })}
+                          {lg.syncedFromOffline ? (
+                            <div className="space-y-0.5">
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+                                <CloudOff className="w-2.5 h-2.5 shrink-0" />
+                                {lg.pendingSync
+                                  ? 'Menunggu Sinkron'
+                                  : `Offline · ${formatSyncDelay(lg.syncDelaySeconds)}`}
+                              </span>
+                              {lg.offlineRecordedAt && (
+                                <div className="text-[11px] text-amber-900">
+                                  Input:{' '}
+                                  {new Date(lg.offlineRecordedAt).toLocaleString('id-ID', {
+                                    dateStyle: 'short',
+                                    timeStyle: 'short',
+                                  })}
+                                </div>
+                              )}
+                              {!lg.pendingSync && (
+                                <div className="text-[10px] text-slate-500">
+                                  Online:{' '}
+                                  {new Date(lg.createdAt).toLocaleString('id-ID', {
+                                    dateStyle: 'short',
+                                    timeStyle: 'short',
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            new Date(lg.createdAt).toLocaleString('id-ID', {
+                              dateStyle: 'short',
+                              timeStyle: 'short',
+                            })
+                          )}
                         </td>
                         <td className="py-2.5 px-4 whitespace-nowrap">
                           <div className="text-xs font-semibold text-slate-900">{lg.actorName}</div>
@@ -2041,9 +2169,9 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                       {/* Custom Add / Subtract Input Row */}
                       <div className={`flex items-center gap-1.5 ${isLockedByOther ? 'opacity-50' : ''}`}>
                         <input
-                          type="number"
-                          min={1}
-                          max={SCHEMA_LIMITS.maxQty}
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
                           readOnly={isLockedByOther}
                           value={qtyVal}
                           onFocus={() => {
@@ -2051,11 +2179,13 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                           }}
                           onChange={(e) => {
                             if (isLockedByOther) return;
+                            const digits = e.target.value.replace(/[^0-9]/g, '').slice(0, 8);
                             setCardQtyInput((prev) => ({
                               ...prev,
-                              [item.kodeStok]: e.target.value,
+                              [item.kodeStok]: digits,
                             }));
                           }}
+                          onWheel={(e) => e.currentTarget.blur()}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') {
                               e.preventDefault();

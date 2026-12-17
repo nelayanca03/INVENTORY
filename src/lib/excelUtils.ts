@@ -2,6 +2,7 @@ import * as XLSX from 'xlsx';
 import {
   MUTATION_TYPE_LABELS,
   SCHEMA_LIMITS,
+  formatSyncDelay,
   sanitizeKodeStok,
   type InventoryItem,
   type LocationDoc,
@@ -57,6 +58,8 @@ export async function parseInventoryFile(file: File): Promise<ParsedImportRow[]>
     throw new Error('File kosong atau tidak memiliki baris data.');
   }
 
+  const seenCodeRow = new Map<string, number>();
+
   return rawRows.map((raw, idx) => {
     const rowNumber = idx + 2;
     const rawNo = pickField(raw, ['no', 'nomor', 'number']);
@@ -94,10 +97,28 @@ export async function parseInventoryFile(file: File): Promise<ParsedImportRow[]>
     let error: string | undefined;
     if (!productCode || productCode.length < 2 || !SCHEMA_LIMITS.kodeStokPattern.test(productCode)) {
       error = 'Product Code / Kode Stok tidak valid (min. 2 karakter).';
+    } else if (seenCodeRow.has(productCode)) {
+      error = `Kode Stok duplikat dengan baris #${seenCodeRow.get(productCode)} — gabungkan atau hapus baris ganda agar stok tidak dobel.`;
     } else if (!productName || productName.length < 2) {
       error = 'Product Name / Nama Item wajib diisi.';
-    } else if (!Number.isFinite(opnameQty) || opnameQty < 0 || opnameQty > SCHEMA_LIMITS.maxQty) {
-      error = 'Opname Qty harus berupa angka >= 0.';
+    } else if (
+      !Number.isFinite(opnameQty) ||
+      !Number.isInteger(opnameQty) ||
+      opnameQty < 0 ||
+      opnameQty > SCHEMA_LIMITS.maxQty
+    ) {
+      error = 'Opname Qty harus berupa bilangan bulat >= 0 (tanpa desimal).';
+    } else if (parsedPrice !== undefined && (!Number.isFinite(parsedPrice) || parsedPrice < 0)) {
+      error = '@Harga harus berupa angka >= 0.';
+    }
+
+    if (
+      productCode &&
+      productCode.length >= 2 &&
+      SCHEMA_LIMITS.kodeStokPattern.test(productCode) &&
+      !seenCodeRow.has(productCode)
+    ) {
+      seenCodeRow.set(productCode, rowNumber);
     }
 
     return {
@@ -108,7 +129,7 @@ export async function parseInventoryFile(file: File): Promise<ParsedImportRow[]>
       category,
       subCategory,
       unit,
-      opnameQty: Number.isFinite(opnameQty) && opnameQty >= 0 ? Math.round(opnameQty) : 0,
+      opnameQty: Number.isInteger(opnameQty) && opnameQty >= 0 ? opnameQty : 0,
       unitPrice:
         parsedPrice !== undefined && Number.isFinite(parsedPrice) && parsedPrice >= 0
           ? Math.round(parsedPrice)
@@ -387,7 +408,7 @@ export function exportMutationsReport(
   const rows = mutations.map((m) => {
     const loc = locationById.get(m.locationId);
     return {
-      Waktu: new Date(m.createdAt).toLocaleString('id-ID'),
+      Waktu: m.pendingSync ? 'Menunggu Sinkron' : new Date(m.createdAt).toLocaleString('id-ID'),
       'Kode Stok': m.kodeStok,
       'Nama Item': m.itemName,
       Lokasi: loc ? `${loc.code} - ${loc.name}` : m.locationId,
@@ -397,6 +418,19 @@ export function exportMutationsReport(
       'Stok Akhir': m.qtyAfter,
       Referensi: m.referenceCode,
       Petugas: m.actorName,
+      'Sumber Input': m.syncedFromOffline
+        ? m.pendingSync
+          ? 'Offline (Menunggu Sinkron)'
+          : 'Input Offline (Telat Sinkron)'
+        : 'Online',
+      'Waktu Input Offline': m.offlineRecordedAt
+        ? new Date(m.offlineRecordedAt).toLocaleString('id-ID')
+        : '-',
+      'Keterlambatan Sinkron': m.syncedFromOffline
+        ? m.pendingSync
+          ? 'Menunggu Sinkron'
+          : formatSyncDelay(m.syncDelaySeconds)
+        : '-',
       Catatan: m.notes,
     };
   });
@@ -422,13 +456,26 @@ export function exportTransfersReport(
     const toLoc = locationById.get(t.toLocationId);
     return {
       'Kode Transfer': t.transferCode,
-      Waktu: new Date(t.createdAt).toLocaleString('id-ID'),
+      Waktu: t.pendingSync ? 'Menunggu Sinkron' : new Date(t.createdAt).toLocaleString('id-ID'),
       'Kode Stok': t.kodeStok,
       'Nama Item': t.itemName,
       'Lokasi Asal': fromLoc ? `${fromLoc.code} - ${fromLoc.name}` : t.fromLocationId,
       'Lokasi Tujuan': toLoc ? `${toLoc.code} - ${toLoc.name}` : t.toLocationId,
       Qty: t.qty,
       Petugas: t.createdByName,
+      'Sumber Input': t.syncedFromOffline
+        ? t.pendingSync
+          ? 'Offline (Menunggu Sinkron)'
+          : 'Input Offline (Telat Sinkron)'
+        : 'Online',
+      'Waktu Input Offline': t.offlineRecordedAt
+        ? new Date(t.offlineRecordedAt).toLocaleString('id-ID')
+        : '-',
+      'Keterlambatan Sinkron': t.syncedFromOffline
+        ? t.pendingSync
+          ? 'Menunggu Sinkron'
+          : formatSyncDelay(t.syncDelaySeconds)
+        : '-',
       Catatan: t.notes,
     };
   });

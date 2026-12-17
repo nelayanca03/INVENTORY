@@ -16,6 +16,7 @@ import {
   type UserProfile,
   type UserRole,
 } from '../types';
+import { withCatalogPhoto } from './catalogPhotos';
 
 interface StoredLocalUser extends UserProfile {
   passwordSalt: string;
@@ -26,6 +27,9 @@ interface LocalStoreData {
   seeded: boolean;
   periodLabel: string;
   allowInsufficientStockTransfer: boolean;
+  masterDeletePasswordSalt?: string;
+  masterDeletePasswordHash?: string;
+  processedOfflineOpIds?: string[];
   users: StoredLocalUser[];
   locations: LocationDoc[];
   items: InventoryItem[];
@@ -105,6 +109,7 @@ function sanitizePhotoUrl(raw: unknown): string {
   if (!val) return '';
   if (
     val.startsWith('/api/photos/') ||
+    val.startsWith('/catalog-photos/') ||
     val.startsWith('local://') ||
     val.startsWith('/src/assets/') ||
     val.startsWith('/assets/') ||
@@ -122,6 +127,33 @@ function clampNonNegativeInt(raw: unknown, max = 10_000_000): number {
   return Math.min(max, n);
 }
 
+function parseStrictNonNegativeInt(raw: unknown, max = 10_000_000): number | null {
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || n < 0 || n > max) return null;
+    return n;
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0 || raw > max) return null;
+    return raw;
+  }
+  return null;
+}
+
+function extractClientRequestId(rawBody: Record<string, unknown>): string | undefined {
+  const meta = rawBody._offlineMeta as { opId?: unknown } | undefined;
+  const raw = rawBody._clientRequestId ?? meta?.opId;
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 64);
+  return clean || undefined;
+}
+
 function randomHex(bytes: number): string {
   const arr = new Uint8Array(bytes);
   crypto.getRandomValues(arr);
@@ -130,6 +162,66 @@ function randomHex(bytes: number): string {
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${randomHex(3)}`;
+}
+
+interface OfflineSyncFields {
+  opId?: string;
+  syncedFromOffline?: boolean;
+  offlineRecordedAt?: string;
+  syncDelaySeconds?: number;
+}
+
+function extractOfflineSyncMeta(rawBody: Record<string, unknown>, nowIso: string): OfflineSyncFields {
+  const meta = rawBody._offlineMeta;
+  if (!meta || typeof meta !== 'object') return {};
+  const rawRecorded = String((meta as { offlineRecordedAt?: unknown }).offlineRecordedAt ?? '').trim();
+  const rawOpId = String((meta as { opId?: unknown }).opId ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 48);
+  const recordedMs = Date.parse(rawRecorded);
+  if (!Number.isFinite(recordedMs)) return {};
+  const nowMs = Date.parse(nowIso);
+  const maxAgeMs = 90 * 24 * 60 * 60 * 1000;
+  const clampedMs = Math.max(nowMs - maxAgeMs, Math.min(nowMs, recordedMs));
+  const syncDelaySeconds = Math.max(0, Math.round((nowMs - clampedMs) / 1000));
+  return {
+    opId: rawOpId || undefined,
+    syncedFromOffline: true,
+    offlineRecordedAt: new Date(clampedMs).toISOString(),
+    syncDelaySeconds,
+  };
+}
+
+function toOfflineAuditProps(meta: OfflineSyncFields): {
+  syncedFromOffline?: boolean;
+  offlineRecordedAt?: string;
+  syncDelaySeconds?: number;
+} {
+  if (!meta.syncedFromOffline) return {};
+  return {
+    syncedFromOffline: true,
+    offlineRecordedAt: meta.offlineRecordedAt,
+    syncDelaySeconds: meta.syncDelaySeconds,
+  };
+}
+
+function isDuplicateOfflineOpLocal(store: LocalStoreData, opId?: string): boolean {
+  if (!opId) return false;
+  return Boolean(store.processedOfflineOpIds?.includes(opId));
+}
+
+function markOfflineOpProcessedLocal(store: LocalStoreData, opId?: string): void {
+  if (!opId) return;
+  if (!Array.isArray(store.processedOfflineOpIds)) {
+    store.processedOfflineOpIds = [];
+  }
+  if (!store.processedOfflineOpIds.includes(opId)) {
+    store.processedOfflineOpIds.push(opId);
+    if (store.processedOfflineOpIds.length > 2000) {
+      store.processedOfflineOpIds = store.processedOfflineOpIds.slice(-2000);
+    }
+  }
 }
 
 async function hashPasswordWeb(
@@ -299,7 +391,21 @@ function deduplicateStockLevels(levels: StockLedger[]): StockLedger[] {
     const locationId = String(raw?.locationId ?? '').trim();
     if (!kodeStok || !locationId) continue;
     const key = `${kodeStok}__${locationId}`;
-    const normalized: StockLedger = { ...raw, id: key, kodeStok, locationId };
+    const normalized: StockLedger = {
+      ...raw,
+      id: key,
+      kodeStok,
+      locationId,
+      awal: clampNonNegativeInt(raw?.awal),
+      barangMasuk: clampNonNegativeInt(raw?.barangMasuk),
+      btRetur: clampNonNegativeInt(raw?.btRetur),
+      costingPecah: clampNonNegativeInt(raw?.costingPecah),
+      costingRusak: clampNonNegativeInt(raw?.costingRusak),
+      costingPemakaian: clampNonNegativeInt(raw?.costingPemakaian),
+      costingTransfer: clampNonNegativeInt(raw?.costingTransfer),
+      costingLainnya: clampNonNegativeInt(raw?.costingLainnya),
+      fisik: clampNonNegativeInt(raw?.fisik),
+    };
     const existing = byKey.get(key);
     if (!existing) {
       byKey.set(key, normalized);
@@ -347,6 +453,13 @@ async function loadLocalStore(): Promise<LocalStoreData> {
         seeded: Boolean(raw.seeded),
         periodLabel: typeof raw.periodLabel === 'string' ? raw.periodLabel : fallback.periodLabel,
         allowInsufficientStockTransfer: Boolean(raw.allowInsufficientStockTransfer),
+        masterDeletePasswordSalt:
+          typeof raw.masterDeletePasswordSalt === 'string' ? raw.masterDeletePasswordSalt : '',
+        masterDeletePasswordHash:
+          typeof raw.masterDeletePasswordHash === 'string' ? raw.masterDeletePasswordHash : '',
+        processedOfflineOpIds: Array.isArray(raw.processedOfflineOpIds)
+          ? raw.processedOfflineOpIds.filter((id): id is string => typeof id === 'string').slice(-2000)
+          : [],
         users: Array.isArray(raw.users) ? raw.users : [],
         locations:
           Array.isArray(raw.locations) && raw.locations.length > 0
@@ -445,7 +558,31 @@ function hasAnyAdmin(store: LocalStoreData): boolean {
   return store.users.some((u) => u.role === 'central_admin' && u.active);
 }
 
+// Serialize all write requests in standalone mode so concurrent inputs never overwrite each other
+let writeMutexTail: Promise<void> = Promise.resolve();
+
+function withLocalWriteLock<T>(task: () => Promise<T>): Promise<T> {
+  const result = writeMutexTail.then(task, task);
+  writeMutexTail = result.then(
+    () => undefined,
+    () => undefined
+  );
+  return result;
+}
+
 export async function handleLocalApiRequest(
+  endpoint: string,
+  method: string,
+  body: Record<string, unknown> | undefined,
+  token: string | null
+): Promise<LocalApiResult> {
+  if (method !== 'GET' && method !== 'HEAD') {
+    return withLocalWriteLock(() => executeLocalApiRequest(endpoint, method, body, token));
+  }
+  return executeLocalApiRequest(endpoint, method, body, token);
+}
+
+async function executeLocalApiRequest(
   endpoint: string,
   method: string,
   body: Record<string, unknown> | undefined,
@@ -568,13 +705,16 @@ export async function handleLocalApiRequest(
       seeded: store.seeded,
       periodLabel: store.periodLabel,
       allowInsufficientStockTransfer: Boolean(store.allowInsufficientStockTransfer),
+      hasCustomMasterDeletePassword: Boolean(
+        store.masterDeletePasswordSalt && store.masterDeletePasswordHash
+      ),
       locations: store.locations,
-      items: store.items,
+      items: store.items.map(withCatalogPhoto),
       stockLevels: store.stockLevels,
       opnameSessions: store.opnameSessions.slice(0, 365),
       opnameLogs: isAdmin ? store.opnameLogs.slice(0, 600) : [],
       transfers: store.transfers.slice(0, 500),
-      mutations: store.mutations.slice(0, 600),
+      mutations: isAdmin ? store.mutations.slice(0, 600) : [],
       users: isAdmin ? store.users.map(toPublicUser) : [],
     };
     return { status: 200, body: snap as unknown as Record<string, unknown> };
@@ -722,6 +862,50 @@ export async function handleLocalApiRequest(
     };
   }
 
+  if (method === 'PATCH' && cleanPath === '/api/settings/master-delete-password') {
+    if (user.role !== 'central_admin') {
+      return {
+        status: 403,
+        body: { error: 'Hanya Admin Pusat yang memiliki akses ke tindakan ini.' },
+      };
+    }
+    const currentAdminPassword = String(payload.currentAdminPassword ?? '');
+    const clearCustom = Boolean(payload.clear);
+    const newPassword = String(payload.newPassword ?? '');
+
+    const adminRecord = store.users.find((u) => u.id === user.id);
+    const validAdmin =
+      Boolean(adminRecord && currentAdminPassword) &&
+      (await verifyPasswordWeb(
+        currentAdminPassword,
+        adminRecord!.passwordSalt,
+        adminRecord!.passwordHash
+      ));
+    if (!validAdmin) {
+      return {
+        status: 403,
+        body: { error: 'Password login Admin Pusat salah. Verifikasi gagal.' },
+      };
+    }
+
+    if (clearCustom) {
+      store.masterDeletePasswordSalt = '';
+      store.masterDeletePasswordHash = '';
+      await saveLocalStore(store);
+      return { status: 200, body: { hasCustomMasterDeletePassword: false } };
+    }
+
+    if (newPassword.length < 6) {
+      return { status: 400, body: { error: 'Password hapus Master Data minimal 6 karakter.' } };
+    }
+
+    const { salt, hash } = await hashPasswordWeb(newPassword);
+    store.masterDeletePasswordSalt = salt;
+    store.masterDeletePasswordHash = hash;
+    await saveLocalStore(store);
+    return { status: 200, body: { hasCustomMasterDeletePassword: true } };
+  }
+
   // --- Locations ---
   if (method === 'POST' && cleanPath === '/api/locations') {
     if (user.role !== 'central_admin') {
@@ -850,6 +1034,32 @@ export async function handleLocalApiRequest(
     if (name.length < 2) return { status: 400, body: { error: 'Nama item minimal 2 karakter.' } };
 
     const now = new Date().toISOString();
+    const requestId = extractClientRequestId(payload);
+    const offlineMeta = extractOfflineSyncMeta(payload, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOpLocal(store, dedupId)) {
+      return { status: 200, body: { deduplicated: true } };
+    }
+
+    const initialByLoc = new Map<string, number>();
+    for (const entry of initialStocks) {
+      const locId = String(entry.locationId ?? '').trim();
+      if (!locId) continue;
+      if (entry.qty === undefined || entry.qty === null || entry.qty === 0 || String(entry.qty) === '' || String(entry.qty) === '0') {
+        continue;
+      }
+      const parsedQty = parseStrictNonNegativeInt(entry.qty);
+      if (parsedQty === null) {
+        return {
+          status: 400,
+          body: { error: 'Stok awal harus berupa bilangan bulat >= 0 (tanpa desimal).' },
+        };
+      }
+      if (parsedQty > 0 && !initialByLoc.has(locId)) {
+        initialByLoc.set(locId, parsedQty);
+      }
+    }
+
     const item: InventoryItem = {
       kodeStok,
       name,
@@ -867,10 +1077,7 @@ export async function handleLocalApiRequest(
     };
     store.items.push(item);
 
-    for (const entry of initialStocks) {
-      const locId = String(entry.locationId ?? '');
-      const qty = clampNonNegativeInt(entry.qty);
-      if (!locId || qty <= 0) continue;
+    for (const [locId, qty] of initialByLoc.entries()) {
       if (!store.locations.some((l) => l.id === locId)) continue;
       if (!canManageLocation(user, locId)) continue;
 
@@ -895,17 +1102,63 @@ export async function handleLocalApiRequest(
         actorId: user.id,
         actorName: user.displayName,
         createdAt: now,
+        ...toOfflineAuditProps(offlineMeta),
       });
     }
 
+    markOfflineOpProcessedLocal(store, dedupId);
     await saveLocalStore(store);
     return { status: 201, body: { item } };
   }
+
+  const verifyDeletePasswordLocal = async (
+    suppliedPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!suppliedPassword) {
+      return {
+        ok: false,
+        error: 'Masukkan password konfirmasi untuk menghapus data Master / inventory.',
+      };
+    }
+    if (store.masterDeletePasswordSalt && store.masterDeletePasswordHash) {
+      const valid = await verifyPasswordWeb(
+        suppliedPassword,
+        store.masterDeletePasswordSalt,
+        store.masterDeletePasswordHash
+      );
+      if (!valid) {
+        return {
+          ok: false,
+          error: 'Password hapus Master Data salah. Penghapusan dibatalkan.',
+        };
+      }
+      return { ok: true };
+    }
+    const userRecord = store.users.find((u) => u.id === user.id);
+    const validUser =
+      Boolean(userRecord) &&
+      (await verifyPasswordWeb(
+        suppliedPassword,
+        userRecord!.passwordSalt,
+        userRecord!.passwordHash
+      ));
+    if (!validUser) {
+      return {
+        ok: false,
+        error: 'Password konfirmasi salah. Masukkan password akun Anda untuk melanjutkan hapus.',
+      };
+    }
+    return { ok: true };
+  };
 
   const itemDeleteMatch = /^\/api\/items\/([^/]+)\/delete$/.exec(cleanPath);
   if (method === 'POST' && itemDeleteMatch) {
     if (user.role === 'branch_staff') {
       return { status: 403, body: { error: 'Staf Cabang tidak memiliki izin untuk menghapus item.' } };
+    }
+    const pwCheck = await verifyDeletePasswordLocal(String(payload.password ?? ''));
+    if (!pwCheck.ok) {
+      return { status: 403, body: { error: pwCheck.error } };
     }
     const kodeStok = sanitizeKodeStok(decodeURIComponent(itemDeleteMatch[1]));
     const item = store.items.find((i) => i.kodeStok === kodeStok);
@@ -1053,6 +1306,10 @@ export async function handleLocalApiRequest(
         body: { error: 'Staf Cabang tidak memiliki izin untuk menghapus data inventory.' },
       };
     }
+    const pwCheck = await verifyDeletePasswordLocal(String(payload.password ?? ''));
+    if (!pwCheck.ok) {
+      return { status: 403, body: { error: pwCheck.error } };
+    }
 
     const scope = payload.scope === 'all' ? 'all' : 'locations';
     const cleanOrphanItems = payload.cleanOrphanItems !== false;
@@ -1149,12 +1406,12 @@ export async function handleLocalApiRequest(
     };
   }
 
-  // --- Clear Mutations ---
+  // --- Clear Mutations (Central Admin Only) ---
   if (method === 'POST' && cleanPath === '/api/mutations/clear') {
-    if (user.role === 'branch_staff') {
+    if (user.role !== 'central_admin') {
       return {
         status: 403,
-        body: { error: 'Hanya Admin Pusat atau Admin Cabang yang dapat menghapus riwayat mutasi.' },
+        body: { error: 'Hanya Admin Pusat yang dapat mengakses atau menghapus riwayat mutasi.' },
       };
     }
     const requestedLoc = String(payload.locationId ?? 'all').trim();
@@ -1185,9 +1442,20 @@ export async function handleLocalApiRequest(
     const kodeStok = sanitizeKodeStok(String(payload.kodeStok ?? ''));
     const locationId = String(payload.locationId ?? '').trim();
     const mode = String(payload.mode ?? '') as MutationType;
-    const amount = clampNonNegativeInt(payload.amount);
+    const parsedAmount = parseStrictNonNegativeInt(payload.amount);
     const referenceCode = String(payload.referenceCode ?? '').trim().slice(0, 64);
     const notes = String(payload.notes ?? '').trim().slice(0, 300);
+
+    if (parsedAmount === null) {
+      return {
+        status: 400,
+        body: {
+          error:
+            'Jumlah stok harus berupa bilangan bulat >= 0 (tanpa tanda koma, desimal, atau huruf).',
+        },
+      };
+    }
+    const amount = parsedAmount;
 
     const item = store.items.find((i) => i.kodeStok === kodeStok);
     if (!item) return { status: 404, body: { error: `Kode Stok "${kodeStok}" tidak ditemukan.` } };
@@ -1202,6 +1470,12 @@ export async function handleLocalApiRequest(
     }
 
     const now = new Date().toISOString();
+    const requestId = extractClientRequestId(payload);
+    const offlineMeta = extractOfflineSyncMeta(payload, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOpLocal(store, dedupId)) {
+      return { status: 200, body: { deduplicated: true } };
+    }
     const ledger = findOrInitLedger(store, kodeStok, locationId, user.id, now);
     const saldoBefore = computeSaldoAkhir(ledger);
     const fisikBefore = ledger.fisik;
@@ -1212,6 +1486,12 @@ export async function handleLocalApiRequest(
     if (mode === 'stock_in') {
       if (amount <= 0) {
         return { status: 400, body: { error: 'Jumlah barang masuk harus lebih dari 0.' } };
+      }
+      if (ledger.fisik + amount > 10_000_000 || ledger.barangMasuk + amount > 10_000_000) {
+        return {
+          status: 400,
+          body: { error: 'Jumlah melebihi batas maksimum pencatatan stok (10.000.000).' },
+        };
       }
       ledger.barangMasuk += amount;
       ledger.fisik += amount;
@@ -1268,8 +1548,10 @@ export async function handleLocalApiRequest(
       actorId: user.id,
       actorName: user.displayName,
       createdAt: now,
+      ...toOfflineAuditProps(offlineMeta),
     });
 
+    markOfflineOpProcessedLocal(store, dedupId);
     await saveLocalStore(store);
     return { status: 200, body: { ledger, saldoAkhir: computeSaldoAkhir(ledger) } };
   }
@@ -1301,6 +1583,13 @@ export async function handleLocalApiRequest(
     }
 
     const now = new Date().toISOString();
+    const requestId = extractClientRequestId(payload);
+    const offlineMeta = extractOfflineSyncMeta(payload, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOpLocal(store, dedupId)) {
+      return { status: 200, body: { deduplicated: true } };
+    }
+    const offlineProps = toOfflineAuditProps(offlineMeta);
     const refCode = `OPN-${checkDate.replace(/-/g, '')}`;
     const sessionId = `${locationId}__${checkDate}`;
     const existingSession = store.opnameSessions.find((s) => s.id === sessionId);
@@ -1311,17 +1600,55 @@ export async function handleLocalApiRequest(
       }
     }
 
-    let checkedCount = 0;
-    let changedCount = 0;
-
+    const dedupEntries = new Map<
+      string,
+      { item: InventoryItem; fisikAwal: number; fisikSesudah: number; entryNotes: string }
+    >();
     for (const raw of rawEntries as Record<string, unknown>[]) {
       const kodeStok = sanitizeKodeStok(String(raw?.kodeStok ?? ''));
       const item = store.items.find((i) => i.kodeStok === kodeStok);
       if (!item) continue;
 
-      const fisikAwal = clampNonNegativeInt(raw?.fisikAwal);
-      const fisikSesudah = clampNonNegativeInt(raw?.fisikSesudah);
+      const parsedSesudah = parseStrictNonNegativeInt(raw?.fisikSesudah);
+      if (parsedSesudah === null) {
+        return {
+          status: 400,
+          body: {
+            error: `Nilai fisik sesudah untuk ${kodeStok} tidak valid (harus bilangan bulat >= 0).`,
+          },
+        };
+      }
+      const existingLedger = store.stockLevels.find(
+        (s) => s.kodeStok === kodeStok && s.locationId === locationId
+      );
+      const parsedAwal =
+        raw?.fisikAwal !== undefined && raw?.fisikAwal !== null && raw?.fisikAwal !== ''
+          ? parseStrictNonNegativeInt(raw.fisikAwal)
+          : existingLedger?.fisik ?? 0;
+      if (parsedAwal === null) {
+        return {
+          status: 400,
+          body: { error: `Nilai fisik awal untuk ${kodeStok} tidak valid.` },
+        };
+      }
       const entryNotes = String(raw?.notes ?? '').trim().slice(0, 200);
+      dedupEntries.set(kodeStok, {
+        item,
+        fisikAwal: parsedAwal,
+        fisikSesudah: parsedSesudah,
+        entryNotes,
+      });
+    }
+
+    if (dedupEntries.size === 0) {
+      return { status: 400, body: { error: 'Tidak ada Kode Stok valid yang ditemukan.' } };
+    }
+
+    let checkedCount = 0;
+    let changedCount = 0;
+
+    for (const [kodeStok, entry] of dedupEntries.entries()) {
+      const { item, fisikAwal, fisikSesudah, entryNotes } = entry;
 
       mergedMap.set(kodeStok, { kodeStok, fisikAwal, fisikSesudah, notes: entryNotes });
       checkedCount++;
@@ -1360,6 +1687,7 @@ export async function handleLocalApiRequest(
         actorId: user.id,
         actorName: user.displayName,
         createdAt: now,
+        ...offlineProps,
       });
 
       if (delta !== 0 || !existingSession) {
@@ -1381,14 +1709,12 @@ export async function handleLocalApiRequest(
           actorId: user.id,
           actorName: user.displayName,
           createdAt: now,
+          ...offlineProps,
         });
       }
     }
 
     if (store.opnameLogs.length > 2000) store.opnameLogs = store.opnameLogs.slice(0, 2000);
-    if (checkedCount === 0) {
-      return { status: 400, body: { error: 'Tidak ada Kode Stok valid yang ditemukan.' } };
-    }
 
     const sessionRecord: OpnameSession = {
       id: sessionId,
@@ -1408,6 +1734,7 @@ export async function handleLocalApiRequest(
       store.opnameSessions.unshift(sessionRecord);
     }
     store.opnameSessions.sort((a, b) => b.checkDate.localeCompare(a.checkDate));
+    markOfflineOpProcessedLocal(store, dedupId);
     await saveLocalStore(store);
     return { status: 200, body: { session: sessionRecord, checkedCount, changedCount } };
   }
@@ -1435,6 +1762,14 @@ export async function handleLocalApiRequest(
     const item = store.items.find((i) => i.kodeStok === kodeStok);
     if (!item) return { status: 404, body: { error: 'Kode Stok tidak ditemukan.' } };
 
+    const now = new Date().toISOString();
+    const requestId = extractClientRequestId(payload);
+    const offlineMeta = extractOfflineSyncMeta(payload, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOpLocal(store, dedupId)) {
+      return { status: 200, body: { deduplicated: true } };
+    }
+
     const boundedDelta = Math.max(
       -10_000_000,
       Math.min(10_000_000, Number.isFinite(rawDelta) ? rawDelta : 0)
@@ -1455,10 +1790,12 @@ export async function handleLocalApiRequest(
       notes,
       actorId: user.id,
       actorName: user.displayName,
-      createdAt: new Date().toISOString(),
+      createdAt: now,
+      ...toOfflineAuditProps(offlineMeta),
     };
     store.opnameLogs.unshift(logEntry);
     if (store.opnameLogs.length > 2000) store.opnameLogs = store.opnameLogs.slice(0, 2000);
+    markOfflineOpProcessedLocal(store, dedupId);
     await saveLocalStore(store);
     return { status: 201, body: { log: logEntry } };
   }
@@ -1468,8 +1805,16 @@ export async function handleLocalApiRequest(
     const kodeStok = sanitizeKodeStok(String(payload.kodeStok ?? ''));
     const fromLocationId = String(payload.fromLocationId ?? '').trim();
     const toLocationId = String(payload.toLocationId ?? '').trim();
-    const qty = clampNonNegativeInt(payload.qty);
+    const parsedQty = parseStrictNonNegativeInt(payload.qty);
     const notes = String(payload.notes ?? '').trim().slice(0, 300);
+
+    if (parsedQty === null || parsedQty <= 0) {
+      return {
+        status: 400,
+        body: { error: 'Jumlah transfer harus berupa bilangan bulat lebih dari 0 (tanpa desimal).' },
+      };
+    }
+    const qty = parsedQty;
 
     const item = store.items.find((i) => i.kodeStok === kodeStok);
     if (!item) return { status: 404, body: { error: `Kode Stok "${kodeStok}" tidak ditemukan.` } };
@@ -1487,9 +1832,16 @@ export async function handleLocalApiRequest(
         body: { error: 'Anda hanya dapat mengirim transfer keluar dari lokasi cabang Anda.' },
       };
     }
-    if (qty <= 0) return { status: 400, body: { error: 'Jumlah transfer harus lebih dari 0.' } };
 
     const now = new Date().toISOString();
+    const requestId = extractClientRequestId(payload);
+    const offlineMeta = extractOfflineSyncMeta(payload, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOpLocal(store, dedupId)) {
+      return { status: 200, body: { deduplicated: true } };
+    }
+    const offlineProps = toOfflineAuditProps(offlineMeta);
+
     const fromLedger = findOrInitLedger(store, kodeStok, fromLocationId, user.id, now);
     const fromAvailable = fromLedger.fisik;
     const isShortStockOverride = qty > fromAvailable;
@@ -1504,6 +1856,12 @@ export async function handleLocalApiRequest(
     }
 
     const toLedger = findOrInitLedger(store, kodeStok, toLocationId, user.id, now);
+    if (toLedger.fisik + qty > 10_000_000 || toLedger.barangMasuk + qty > 10_000_000) {
+      return {
+        status: 400,
+        body: { error: 'Jumlah stok tujuan melebihi batas maksimum (10.000.000).' },
+      };
+    }
     const toAvailableBefore = toLedger.fisik;
 
     fromLedger.costingTransfer += qty;
@@ -1517,7 +1875,11 @@ export async function handleLocalApiRequest(
     toLedger.updatedAt = now;
 
     const transferId = makeId('trf');
-    const transferCode = `TRF-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const year = new Date().getFullYear();
+    let transferCode = `TRF-${year}-${randomHex(2).toUpperCase()}`;
+    while (store.transfers.some((t) => t.transferCode === transferCode)) {
+      transferCode = `TRF-${year}-${randomHex(3).toUpperCase()}`;
+    }
     const overrideSuffix = isShortStockOverride
       ? ` [Override stok kurang: tersedia ${fromAvailable}]`
       : '';
@@ -1535,6 +1897,7 @@ export async function handleLocalApiRequest(
       createdBy: user.id,
       createdByName: user.displayName,
       createdAt: now,
+      ...offlineProps,
     };
     store.transfers.unshift(transfer);
 
@@ -1553,6 +1916,7 @@ export async function handleLocalApiRequest(
       actorId: user.id,
       actorName: user.displayName,
       createdAt: now,
+      ...offlineProps,
     });
 
     store.mutations.unshift({
@@ -1570,14 +1934,22 @@ export async function handleLocalApiRequest(
       actorId: user.id,
       actorName: user.displayName,
       createdAt: now,
+      ...offlineProps,
     });
 
+    markOfflineOpProcessedLocal(store, dedupId);
     await saveLocalStore(store);
     return { status: 201, body: { transfer } };
   }
 
-  // --- Bulk Import Location Stock ---
+  // --- Bulk Import Location Stock (Central Admin Only) ---
   if (method === 'POST' && cleanPath === '/api/import') {
+    if (user.role !== 'central_admin') {
+      return {
+        status: 403,
+        body: { error: 'Fitur Import & Eksport hanya tersedia untuk Admin Pusat.' },
+      };
+    }
     const rows = Array.isArray(payload.rows) ? (payload.rows as Record<string, unknown>[]) : [];
     const mode = payload.mode === 'add' ? 'add' : 'set';
     const targetLocationId = String(payload.locationId ?? '').trim();
@@ -1593,9 +1965,18 @@ export async function handleLocalApiRequest(
     }
 
     const now = new Date().toISOString();
+    const requestId = extractClientRequestId(payload);
+    const offlineMeta = extractOfflineSyncMeta(payload, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOpLocal(store, dedupId)) {
+      return { status: 200, body: { deduplicated: true, importedCount: 0, skippedCount: 0 } };
+    }
+
     const batchRef = `IMP-${now.slice(2, 10).replace(/-/g, '')}-${randomHex(2).toUpperCase()}`;
     let importedCount = 0;
     let skippedCount = 0;
+    let duplicateCount = 0;
+    const seenInBatch = new Set<string>();
     const batchBeforeByCode = new Map<string, number>();
     const batchAfterByCode = new Map<string, number>();
     const batchNameByCode = new Map<string, string>();
@@ -1607,11 +1988,24 @@ export async function handleLocalApiRequest(
         skippedCount++;
         continue;
       }
+      if (seenInBatch.has(kodeStok)) {
+        duplicateCount++;
+        skippedCount++;
+        continue;
+      }
+
+      const rawQtyVal = raw?.opnameQty ?? raw?.qty ?? 0;
+      const parsedQty = parseStrictNonNegativeInt(rawQtyVal);
+      if (parsedQty === null) {
+        skippedCount++;
+        continue;
+      }
+      seenInBatch.add(kodeStok);
 
       const category = (String(raw?.category ?? '').trim() || 'GUDANG STOCK').slice(0, 60);
       const subCategory = (String(raw?.subCategory ?? '').trim() || category).slice(0, 60);
       const unit = (String(raw?.unit ?? '').trim() || 'PCS').slice(0, 24);
-      const qty = clampNonNegativeInt(raw?.opnameQty ?? raw?.qty);
+      const qty = parsedQty;
       const unitPrice =
         raw?.unitPrice !== undefined ? clampNonNegativeInt(raw.unitPrice, 1_000_000_000) : null;
 
@@ -1647,8 +2041,8 @@ export async function handleLocalApiRequest(
       if (!batchBeforeByCode.has(kodeStok)) batchBeforeByCode.set(kodeStok, qtyBefore);
 
       if (mode === 'add') {
-        ledger.barangMasuk += qty;
-        ledger.fisik += qty;
+        ledger.barangMasuk = Math.min(10_000_000, ledger.barangMasuk + qty);
+        ledger.fisik = Math.min(10_000_000, ledger.fisik + qty);
       } else {
         ledger.awal = qty;
         ledger.barangMasuk = 0;
@@ -1704,22 +2098,29 @@ export async function handleLocalApiRequest(
         actorId: user.id,
         actorName: user.displayName,
         createdAt: now,
+        ...toOfflineAuditProps(offlineMeta),
       });
     }
 
+    markOfflineOpProcessedLocal(store, dedupId);
     await saveLocalStore(store);
     return {
       status: 200,
-      body: { importedCount: uniqueCodes.length, totalRowsProcessed: importedCount, skippedCount },
+      body: {
+        importedCount: uniqueCodes.length,
+        totalRowsProcessed: importedCount,
+        skippedCount,
+        duplicateCount,
+      },
     };
   }
 
-  // --- Bulk Import Master Only ---
+  // --- Bulk Import Master Only (Central Admin Only) ---
   if (method === 'POST' && cleanPath === '/api/import/master') {
-    if (user.role === 'branch_staff') {
+    if (user.role !== 'central_admin') {
       return {
         status: 403,
-        body: { error: 'Hanya Admin Pusat atau Admin Cabang yang dapat mengimpor Master Barang.' },
+        body: { error: 'Fitur Import Master Barang hanya tersedia untuk Admin Pusat.' },
       };
     }
     const rows = Array.isArray(payload.rows) ? (payload.rows as Record<string, unknown>[]) : [];
@@ -1728,6 +2129,22 @@ export async function handleLocalApiRequest(
     }
 
     const now = new Date().toISOString();
+    const requestId = extractClientRequestId(payload);
+    const offlineMeta = extractOfflineSyncMeta(payload, now);
+    const dedupId = requestId || offlineMeta.opId;
+    if (isDuplicateOfflineOpLocal(store, dedupId)) {
+      return {
+        status: 200,
+        body: {
+          deduplicated: true,
+          createdCount: 0,
+          updatedCount: 0,
+          skippedCount: 0,
+          totalMaster: store.items.length,
+        },
+      };
+    }
+
     let createdCount = 0;
     let updatedCount = 0;
     let skippedCount = 0;
@@ -1736,7 +2153,7 @@ export async function handleLocalApiRequest(
     for (const raw of rows) {
       const kodeStok = sanitizeKodeStok(String(raw?.productCode ?? raw?.kodeStok ?? ''));
       const name = String(raw?.productName ?? raw?.name ?? '').trim().slice(0, 140);
-      if (kodeStok.length < 2 || name.length < 2) {
+      if (kodeStok.length < 2 || name.length < 2 || seenInBatch.has(kodeStok)) {
         skippedCount++;
         continue;
       }
@@ -1774,11 +2191,12 @@ export async function handleLocalApiRequest(
         if (unitPrice !== null && unitPrice > 0) item.unitPrice = unitPrice;
         if (incomingPhoto) item.photoUrl = incomingPhoto;
         item.updatedAt = now;
-        if (!seenInBatch.has(kodeStok)) updatedCount++;
+        updatedCount++;
       }
       seenInBatch.add(kodeStok);
     }
 
+    markOfflineOpProcessedLocal(store, dedupId);
     await saveLocalStore(store);
     return {
       status: 200,

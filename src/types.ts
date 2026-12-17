@@ -88,6 +88,10 @@ export interface StockTransfer {
   createdBy: string;
   createdByName: string;
   createdAt: string;
+  syncedFromOffline?: boolean;
+  offlineRecordedAt?: string;
+  syncDelaySeconds?: number;
+  pendingSync?: boolean;
 }
 
 export interface StockMutation {
@@ -105,6 +109,10 @@ export interface StockMutation {
   actorId: string;
   actorName: string;
   createdAt: string;
+  syncedFromOffline?: boolean;
+  offlineRecordedAt?: string;
+  syncDelaySeconds?: number;
+  pendingSync?: boolean;
 }
 
 export interface OpnameEntry {
@@ -144,12 +152,17 @@ export interface OpnameLogEntry {
   actorId: string;
   actorName: string;
   createdAt: string;
+  syncedFromOffline?: boolean;
+  offlineRecordedAt?: string;
+  syncDelaySeconds?: number;
+  pendingSync?: boolean;
 }
 
 export interface AppSnapshot {
   seeded: boolean;
   periodLabel: string;
   allowInsufficientStockTransfer?: boolean;
+  hasCustomMasterDeletePassword?: boolean;
   locations: LocationDoc[];
   items: InventoryItem[];
   stockLevels: StockLedger[];
@@ -252,3 +265,25 @@ export const MUTATION_TYPE_LABELS: Record<MutationType, string> = {
   transfer_in: 'Transfer Masuk',
   import: 'Import Massal',
 };
+
+export function formatSyncDelay(seconds?: number): string {
+  if (seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
+    return 'Input Offline';
+  }
+  const totalSec = Math.round(seconds);
+  if (totalSec < 60) {
+    return `Telat ${Math.max(1, totalSec)} dtk`;
+  }
+  const totalMin = Math.floor(totalSec / 60);
+  if (totalMin < 60) {
+    return `Telat ${totalMin} mnt`;
+  }
+  const hours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  if (hours < 24) {
+    return remMin > 0 ? `Telat ${hours} jam ${remMin} mnt` : `Telat ${hours} jam`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `Telat ${days} hari ${remHours} jam` : `Telat ${days} hari`;
+}

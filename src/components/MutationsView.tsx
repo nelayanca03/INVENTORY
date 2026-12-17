@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { AlertTriangle, Download, Search, Trash2, X } from 'lucide-react';
+import { AlertTriangle, CloudOff, Download, Search, Trash2, X } from 'lucide-react';
 import {
   MUTATION_TYPE_LABELS,
+  formatSyncDelay,
   type LocationDoc,
   type MutationType,
   type StockMutation,
@@ -32,6 +33,7 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
   const [search, setSearch] = useState('');
   const [locationFilter, setLocationFilter] = useState('all');
   const [typeFilter, setTypeFilter] = useState<'all' | MutationType>('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'offline' | 'online'>('all');
   const [dateRange, setDateRange] = useState<DateRangeValue>({ start: '', end: '' });
 
   const [clearModalOpen, setClearModalOpen] = useState(false);
@@ -113,6 +115,11 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
     return result;
   }, [mutations]);
 
+  const allOfflineCount = useMemo(
+    () => summarizedRows.filter(({ mutation: m }) => Boolean(m.syncedFromOffline)).length,
+    [summarizedRows]
+  );
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const fromTime = dateRange.start ? new Date(`${dateRange.start}T00:00:00`).getTime() : null;
@@ -122,6 +129,8 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
       .filter(({ mutation: m, groupedCodes }) => {
         if (locationFilter !== 'all' && m.locationId !== locationFilter) return false;
         if (typeFilter !== 'all' && m.type !== typeFilter) return false;
+        if (sourceFilter === 'offline' && !m.syncedFromOffline) return false;
+        if (sourceFilter === 'online' && m.syncedFromOffline) return false;
         if (fromTime || toTime) {
           const ts = new Date(m.createdAt).getTime();
           if (fromTime && ts < fromTime) return false;
@@ -140,7 +149,7 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
         return true;
       })
       .map((entry) => entry.mutation);
-  }, [summarizedRows, locationFilter, typeFilter, dateRange, search]);
+  }, [summarizedRows, locationFilter, typeFilter, sourceFilter, dateRange, search]);
 
   const summary = useMemo(() => {
     let totalIn = 0;
@@ -201,7 +210,7 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
 
   return (
     <div className="space-y-5">
-      <div className="grid grid-cols-1 sm:grid-cols-3 bg-white border border-slate-200 rounded-xl divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-xl divide-y sm:divide-y-0 sm:divide-x divide-slate-200 overflow-hidden">
         <div className="p-4">
           <div className="text-xs font-medium text-slate-500">Total Mutasi Masuk</div>
           <div className="mt-1 text-2xl font-mono tabular-nums font-bold text-emerald-700">
@@ -227,10 +236,42 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500">Sesuai filter aktif</div>
         </div>
+        <button
+          type="button"
+          onClick={() => setSourceFilter((prev) => (prev === 'offline' ? 'all' : 'offline'))}
+          className={`p-4 text-left transition-colors cursor-pointer ${
+            sourceFilter === 'offline'
+              ? 'bg-amber-50/80 hover:bg-amber-50'
+              : 'hover:bg-slate-50/80'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-slate-500">Input Offline / Telat</span>
+            <CloudOff
+              className={`w-3.5 h-3.5 ${
+                allOfflineCount > 0 || sourceFilter === 'offline'
+                  ? 'text-amber-600'
+                  : 'text-slate-400'
+              }`}
+            />
+          </div>
+          <div
+            className={`mt-1 text-2xl font-mono tabular-nums font-bold ${
+              allOfflineCount > 0 ? 'text-amber-700' : 'text-slate-900'
+            }`}
+          >
+            {allOfflineCount.toLocaleString('id-ID')}
+          </div>
+          <div className="mt-0.5 text-[11px] text-slate-500">
+            {sourceFilter === 'offline'
+              ? 'Filter aktif · klik untuk lihat semua'
+              : 'Klik untuk filter log input telat'}
+          </div>
+        </button>
       </div>
 
       <div className="bg-white border border-slate-200 rounded-xl p-4">
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-[1fr_auto_auto_auto_auto] gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-[1fr_auto_auto_auto_auto_auto] gap-3">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -268,6 +309,21 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
                 {MUTATION_TYPE_LABELS[t]}
               </option>
             ))}
+          </select>
+
+          <select
+            value={sourceFilter}
+            onChange={(e) => setSourceFilter(e.target.value as 'all' | 'offline' | 'online')}
+            aria-label="Filter sumber input"
+            className={`px-3 py-2 text-xs font-medium border rounded-lg ${
+              sourceFilter === 'offline'
+                ? 'bg-amber-50 border-amber-300 text-amber-900'
+                : 'bg-white border-slate-200 text-slate-700'
+            }`}
+          >
+            <option value="all">Semua Sumber</option>
+            <option value="offline">Input Offline / Telat ({allOfflineCount})</option>
+            <option value="online">Input Online Langsung</option>
           </select>
 
           <DateRangePicker
@@ -336,12 +392,48 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
                 {filtered.map((m) => {
                   const loc = locationById.get(m.locationId);
                   return (
-                    <tr key={m.id} className="hover:bg-slate-50/70 transition-colors">
+                    <tr
+                      key={m.id}
+                      className={
+                        m.syncedFromOffline
+                          ? 'bg-amber-50/40 hover:bg-amber-50/70 transition-colors'
+                          : 'hover:bg-slate-50/70 transition-colors'
+                      }
+                    >
                       <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                        {new Date(m.createdAt).toLocaleString('id-ID', {
-                          dateStyle: 'short',
-                          timeStyle: 'short',
-                        })}
+                        {m.syncedFromOffline ? (
+                          <div className="space-y-0.5">
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+                              <CloudOff className="w-2.5 h-2.5 shrink-0" />
+                              {m.pendingSync
+                                ? 'Menunggu Sinkron'
+                                : `Offline · ${formatSyncDelay(m.syncDelaySeconds)}`}
+                            </span>
+                            {m.offlineRecordedAt && (
+                              <div className="text-[11px] text-amber-900">
+                                Input:{' '}
+                                {new Date(m.offlineRecordedAt).toLocaleString('id-ID', {
+                                  dateStyle: 'short',
+                                  timeStyle: 'short',
+                                })}
+                              </div>
+                            )}
+                            {!m.pendingSync && (
+                              <div className="text-[10px] text-slate-500">
+                                Online:{' '}
+                                {new Date(m.createdAt).toLocaleString('id-ID', {
+                                  dateStyle: 'short',
+                                  timeStyle: 'short',
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          new Date(m.createdAt).toLocaleString('id-ID', {
+                            dateStyle: 'short',
+                            timeStyle: 'short',
+                          })
+                        )}
                       </td>
                       <td className="py-2.5 px-4 font-mono text-xs font-semibold text-blue-700 whitespace-nowrap">
                         {m.kodeStok}

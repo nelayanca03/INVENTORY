@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Building2,
   KeyRound,
+  Lock,
   Plus,
   ShieldCheck,
   Trash2,
@@ -18,7 +19,11 @@ import {
   type UserProfile,
   type UserRole,
 } from '../types';
-import { mutateOrQueue } from '../lib/apiClient';
+import {
+  formatErrorMessage,
+  mutateOrQueue,
+  sendAuthenticatedMutation,
+} from '../lib/apiClient';
 
 interface BranchesAccessViewProps {
   locations: LocationDoc[];
@@ -26,6 +31,7 @@ interface BranchesAccessViewProps {
   stockLevels: StockLedger[];
   periodLabel: string;
   allowInsufficientStockTransfer: boolean;
+  hasCustomMasterDeletePassword: boolean;
   profile: UserProfile;
   onToggleInsufficientStock: (next: boolean) => Promise<void>;
   onNotify: (message: string) => void;
@@ -37,16 +43,23 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
   stockLevels,
   periodLabel,
   allowInsufficientStockTransfer,
+  hasCustomMasterDeletePassword,
   profile,
   onToggleInsufficientStock,
   onNotify,
 }) => {
   const isCentral = profile.role === 'central_admin';
 
-  // Period label editor & transfer policy toggle
+  // Period label editor, transfer policy toggle & master delete password editor
   const [periodInput, setPeriodInput] = useState(periodLabel);
   const [savingPeriod, setSavingPeriod] = useState(false);
   const [savingTransferPolicy, setSavingTransferPolicy] = useState(false);
+  const [showMasterPwForm, setShowMasterPwForm] = useState(false);
+  const [currentAdminPw, setCurrentAdminPw] = useState('');
+  const [newMasterDeletePw, setNewMasterDeletePw] = useState('');
+  const [confirmMasterDeletePw, setConfirmMasterDeletePw] = useState('');
+  const [savingMasterPw, setSavingMasterPw] = useState(false);
+  const [masterPwError, setMasterPwError] = useState<string | null>(null);
 
   // Add Location form
   const [showAddLoc, setShowAddLoc] = useState(false);
@@ -99,6 +112,74 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
       onNotify(`Periode Daftar Inventory diperbarui menjadi "${periodInput.trim()}".`);
     } finally {
       setSavingPeriod(false);
+    }
+  };
+
+  const handleSaveMasterDeletePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMasterPwError(null);
+    if (!currentAdminPw) {
+      setMasterPwError('Masukkan password login Admin Pusat Anda untuk verifikasi.');
+      return;
+    }
+    if (newMasterDeletePw.length < 6) {
+      setMasterPwError('Password hapus Master Data minimal 6 karakter.');
+      return;
+    }
+    if (newMasterDeletePw !== confirmMasterDeletePw) {
+      setMasterPwError('Konfirmasi password hapus Master Data tidak cocok.');
+      return;
+    }
+
+    setSavingMasterPw(true);
+    try {
+      await sendAuthenticatedMutation({
+        method: 'PATCH',
+        endpoint: '/api/settings/master-delete-password',
+        body: {
+          currentAdminPassword: currentAdminPw,
+          newPassword: newMasterDeletePw,
+        },
+      });
+      setCurrentAdminPw('');
+      setNewMasterDeletePw('');
+      setConfirmMasterDeletePw('');
+      setShowMasterPwForm(false);
+      onNotify('Password khusus hapus Master Data berhasil diperbarui.');
+    } catch (err) {
+      setMasterPwError(formatErrorMessage(err, 'Gagal menyimpan password hapus Master Data.'));
+    } finally {
+      setSavingMasterPw(false);
+    }
+  };
+
+  const handleClearCustomMasterDeletePassword = async () => {
+    setMasterPwError(null);
+    if (!currentAdminPw) {
+      setMasterPwError('Masukkan password login Admin Pusat Anda di kolom atas untuk mereset.');
+      return;
+    }
+    setSavingMasterPw(true);
+    try {
+      await sendAuthenticatedMutation({
+        method: 'PATCH',
+        endpoint: '/api/settings/master-delete-password',
+        body: {
+          currentAdminPassword: currentAdminPw,
+          clear: true,
+        },
+      });
+      setCurrentAdminPw('');
+      setNewMasterDeletePw('');
+      setConfirmMasterDeletePw('');
+      setShowMasterPwForm(false);
+      onNotify(
+        'Password khusus dihapus — penghapusan Master Data kembali menggunakan password akun masing-masing.'
+      );
+    } catch (err) {
+      setMasterPwError(formatErrorMessage(err, 'Gagal mereset password hapus Master Data.'));
+    } finally {
+      setSavingMasterPw(false);
     }
   };
 
@@ -314,6 +395,141 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                   ? 'Aktif'
                   : 'Nonaktif'}
             </button>
+          </section>
+
+          <section className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-lg bg-red-50 border border-red-200 flex items-center justify-center text-red-600 shrink-0">
+                  <Lock className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-sm font-semibold text-slate-900">
+                      Password Hapus Master Data
+                    </h2>
+                    <span
+                      className={`text-[11px] font-semibold ${
+                        hasCustomMasterDeletePassword ? 'text-emerald-700' : 'text-slate-500'
+                      }`}
+                    >
+                      ·{' '}
+                      {hasCustomMasterDeletePassword
+                        ? 'Password Khusus Aktif'
+                        : 'Menggunakan Password Login Akun'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Setiap penghapusan Master Barang atau data inventory wajib memasukkan password.
+                    Anda dapat mengatur password khusus terpisah dari password login di sini.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMasterPwError(null);
+                  setShowMasterPwForm((v) => !v);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-red-600" />
+                {showMasterPwForm
+                  ? 'Tutup Pengaturan'
+                  : hasCustomMasterDeletePassword
+                    ? 'Ubah Password Hapus'
+                    : 'Atur Password Khusus'}
+              </button>
+            </div>
+
+            {showMasterPwForm && (
+              <form
+                onSubmit={handleSaveMasterDeletePassword}
+                className="pt-4 border-t border-slate-100 space-y-3"
+              >
+                {masterPwError && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-800">
+                    {masterPwError}
+                  </div>
+                )}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Password Login Admin Pusat *
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      autoComplete="current-password"
+                      value={currentAdminPw}
+                      onChange={(e) => setCurrentAdminPw(e.target.value)}
+                      placeholder="Verifikasi password akun Anda"
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Password Hapus Master Baru *
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={newMasterDeletePw}
+                      onChange={(e) => setNewMasterDeletePw(e.target.value)}
+                      placeholder="Minimal 6 karakter"
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Ulangi Password Baru *
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={confirmMasterDeletePw}
+                      onChange={(e) => setConfirmMasterDeletePw(e.target.value)}
+                      placeholder="Konfirmasi password baru"
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div>
+                    {hasCustomMasterDeletePassword && (
+                      <button
+                        type="button"
+                        disabled={savingMasterPw}
+                        onClick={() => void handleClearCustomMasterDeletePassword()}
+                        className="text-xs font-medium text-red-700 hover:underline disabled:opacity-50 cursor-pointer"
+                      >
+                        Reset ke Password Login Akun
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowMasterPwForm(false)}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingMasterPw}
+                      className="px-3.5 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50 cursor-pointer"
+                    >
+                      {savingMasterPw ? 'Menyimpan...' : 'Simpan Password Hapus'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
           </section>
         </div>
       )}
