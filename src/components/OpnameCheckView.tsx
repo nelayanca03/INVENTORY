@@ -17,10 +17,8 @@ import {
   MapPin,
   Minus,
   Plus,
-  RotateCcw,
   Save,
   Search,
-  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -296,7 +294,6 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   const [showFinishModal, setShowFinishModal] = useState(false);
   const [completedSummary, setCompletedSummary] = useState<CompletedSummary | null>(null);
   const [saving, setSaving] = useState(false);
-  const [confirmReset, setConfirmReset] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastActionBanner, setLastActionBanner] = useState<string | null>(null);
 
@@ -351,7 +348,6 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     hasHydratedSessionRef.current = false;
 
     setError(null);
-    setConfirmReset(false);
     setLastActionBanner(null);
     setShowFinishModal(false);
     setActiveEdit(null);
@@ -689,18 +685,6 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     });
   };
 
-  const clearItemTally = (kodeStok: string) => {
-    if (!guardActiveEdit(kodeStok)) return;
-    if (activeEdit && activeEdit.kodeStok === kodeStok) {
-      setActiveEdit(null);
-    }
-    setTallies((prev) => {
-      const copy = { ...prev };
-      delete copy[kodeStok];
-      return copy;
-    });
-  };
-
   // Build visible item list for the 3x5 photo grid
   const checkedCodes = useMemo(() => Object.keys(tallies), [tallies]);
 
@@ -941,16 +925,6 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     setActiveEdit(null);
     setCurrentPage(1);
     setError(null);
-  };
-
-  const handleResetDraft = () => {
-    setTallies({});
-    setSessionNotes('');
-    setLastActionBanner(null);
-    setConfirmReset(false);
-    setDraftRestored(false);
-    setActiveEdit(null);
-    clearDraft(effectiveLocationId, checkDate);
   };
 
   const handleOpenFinishModal = () => {
@@ -2126,46 +2100,6 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                         </div>
                       </div>
 
-                      {/* Quick - / + Stepper Buttons */}
-                      <div className={`grid grid-cols-4 gap-1.5 ${isLockedByOther ? 'opacity-50' : ''}`}>
-                        <button
-                          type="button"
-                          onClick={() => applyStep(item.kodeStok, 'subtract', 5)}
-                          className={`py-2 text-xs font-mono font-semibold text-red-700 bg-red-50/70 border border-red-200 hover:bg-red-100 rounded-md transition-colors ${
-                            isLockedByOther ? 'cursor-not-allowed' : 'cursor-pointer'
-                          }`}
-                        >
-                          -5
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => applyStep(item.kodeStok, 'subtract', 1)}
-                          className={`py-2 text-xs font-mono font-semibold text-red-700 bg-red-50/70 border border-red-200 hover:bg-red-100 rounded-md transition-colors ${
-                            isLockedByOther ? 'cursor-not-allowed' : 'cursor-pointer'
-                          }`}
-                        >
-                          -1
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => applyStep(item.kodeStok, 'add', 1)}
-                          className={`py-2 text-xs font-mono font-semibold text-blue-700 bg-blue-50/70 border border-blue-200 hover:bg-blue-100 rounded-md transition-colors ${
-                            isLockedByOther ? 'cursor-not-allowed' : 'cursor-pointer'
-                          }`}
-                        >
-                          +1
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => applyStep(item.kodeStok, 'add', 5)}
-                          className={`py-2 text-xs font-mono font-semibold text-blue-700 bg-blue-50/70 border border-blue-200 hover:bg-blue-100 rounded-md transition-colors ${
-                            isLockedByOther ? 'cursor-not-allowed' : 'cursor-pointer'
-                          }`}
-                        >
-                          +5
-                        </button>
-                      </div>
-
                       {/* Custom Add / Subtract Input Row */}
                       <div className={`flex items-center gap-1.5 ${isLockedByOther ? 'opacity-50' : ''}`}>
                         <input
@@ -2254,7 +2188,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                         </div>
                       )}
 
-                      {/* Optional Spot Note Toggle + Clear Item Tally */}
+                      {/* Optional Spot Note Toggle */}
                       <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-100">
                         <button
                           type="button"
@@ -2269,19 +2203,6 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                               ? `Titik: ${spotVal}`
                               : '+ Catatan titik/rak'}
                         </button>
-                        {tally && !isEditingThis && (
-                          <button
-                            type="button"
-                            onClick={() => clearItemTally(item.kodeStok)}
-                            className={`inline-flex items-center gap-1 text-slate-400 hover:text-red-600 ${
-                              isLockedByOther ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
-                            }`}
-                            title="Reset hitungan barang ini"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                            Reset
-                          </button>
-                        )}
                       </div>
 
                       {isSpotExpanded && (
@@ -2442,36 +2363,6 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {checkedCodes.length > 0 &&
-                (confirmReset ? (
-                  <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
-                    <span className="text-xs font-medium text-red-800">Reset semua hitungan?</span>
-                    <button
-                      type="button"
-                      onClick={handleResetDraft}
-                      className="px-2 py-0.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
-                    >
-                      Ya
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmReset(false)}
-                      className="px-2 py-0.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded cursor-pointer"
-                    >
-                      Batal
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmReset(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Reset Draf
-                  </button>
-                ))}
-
               <button
                 type="button"
                 disabled={saving || checkedCodes.length === 0}
@@ -2558,7 +2449,6 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                         <th className="py-2.5 px-3 text-right font-semibold whitespace-nowrap">
                           Selisih
                         </th>
-                        <th className="py-2.5 px-2 text-right font-semibold"></th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -2594,17 +2484,6 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                               {diff > 0
                                 ? `+${diff.toLocaleString('id-ID')}`
                                 : diff.toLocaleString('id-ID')}
-                            </td>
-                            <td className="py-2 px-2 text-right">
-                              <button
-                                type="button"
-                                onClick={() => clearItemTally(code)}
-                                className="text-slate-400 hover:text-red-600 p-1 cursor-pointer"
-                                title="Hapus dari daftar opname"
-                                aria-label={`Hapus ${code}`}
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
                             </td>
                           </tr>
                         );
