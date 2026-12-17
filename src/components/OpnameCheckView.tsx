@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Building2,
@@ -8,12 +9,15 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
+  Filter,
   History,
   LayoutGrid,
+  Lock,
   MapPin,
   Minus,
   Plus,
   RotateCcw,
+  Save,
   Search,
   Trash2,
   X,
@@ -55,6 +59,12 @@ interface TallyStep {
 interface ItemTallyState {
   fisikAwal: number;
   steps: TallyStep[];
+}
+
+interface ActiveItemEdit {
+  kodeStok: string;
+  prevTally: ItemTallyState | null;
+  totalBefore: number;
 }
 
 interface StoredOpnameDraft {
@@ -261,6 +271,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
   // Grid filter & pagination state (15 per page = 3 x 5)
   const [scopeFilter, setScopeFilter] = useState<'location' | 'all_master' | 'checked'>('location');
+  const [onlyPrevStock, setOnlyPrevStock] = useState(false);
+  const [onlySelisih, setOnlySelisih] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
 
@@ -268,6 +280,11 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   const [cardQtyInput, setCardQtyInput] = useState<Record<string, string>>({});
   const [cardSpotInput, setCardSpotInput] = useState<Record<string, string>>({});
   const [expandedSpotCard, setExpandedSpotCard] = useState<string | null>(null);
+
+  // Per-item staged edit lock: user must Save current item before editing another item
+  // and only ONE summary audit log is sent when clicking Save (avoiding log spam)
+  const [activeEdit, setActiveEdit] = useState<ActiveItemEdit | null>(null);
+  const [savingItem, setSavingItem] = useState(false);
 
   // Finish confirmation modal & completion state
   const [showFinishModal, setShowFinishModal] = useState(false);
@@ -289,6 +306,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     setConfirmReset(false);
     setLastActionBanner(null);
     setShowFinishModal(false);
+    setActiveEdit(null);
     setApplyToLiveStock(checkDate >= getTodayIso());
 
     if (!effectiveLocationId) {
@@ -343,7 +361,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   // Reset pagination to page 1 on filter/search/location change
   useEffect(() => {
     setCurrentPage(1);
-  }, [scopeFilter, searchQuery, effectiveLocationId]);
+  }, [scopeFilter, onlyPrevStock, onlySelisih, searchQuery, effectiveLocationId]);
 
   const getFisikAwal = (kodeStok: string): number => {
     const existing = tallies[kodeStok];
@@ -356,44 +374,59 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     return ledger ? ledger.fisik : 0;
   };
 
-  // Fire-and-forget live audit log so Admin Pusat sees every + / - step in real time
-  const recordStepAuditLog = (params: {
+  // Guard: prevent editing another item or leaving while current item is unsaved
+  const guardActiveEdit = (targetKodeStok?: string): boolean => {
+    if (!activeEdit) return true;
+    if (targetKodeStok && activeEdit.kodeStok === targetKodeStok) return true;
+    const activeItem = itemByCode.get(activeEdit.kodeStok);
+    setError(
+      `Simpan barang sebelumnya (${activeEdit.kodeStok}${activeItem ? ` — ${activeItem.name}` : ''}) terlebih dahulu sebelum menambah atau mengurangi barang lain.`
+    );
+    gridTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return false;
+  };
+
+  // Record ONE consolidated audit log entry when user clicks "Simpan" on the active item
+  const recordSavedItemAuditLog = async (params: {
     kodeStok: string;
     action: 'add' | 'subtract';
     delta: number;
     totalBefore: number;
     totalAfter: number;
     spot: string;
+    notes: string;
   }) => {
     if (!effectiveLocationId || isOfflineNow()) return;
-    void mutateOrQueue({
-      method: 'POST',
-      endpoint: '/api/opname/log',
-      body: {
-        locationId: effectiveLocationId,
-        checkDate,
-        kodeStok: params.kodeStok,
-        action: params.action,
-        delta: params.delta,
-        totalBefore: params.totalBefore,
-        totalAfter: params.totalAfter,
-        spot: params.spot,
-        notes: params.spot
-          ? `${params.action === 'add' ? 'Tambah' : 'Kurangi'} di ${params.spot}`
-          : '',
-      },
-      label: `Log Opname ${params.kodeStok}`,
-    }).catch(() => {
-      // Non-blocking audit log
-    });
+    try {
+      await mutateOrQueue({
+        method: 'POST',
+        endpoint: '/api/opname/log',
+        body: {
+          locationId: effectiveLocationId,
+          checkDate,
+          kodeStok: params.kodeStok,
+          action: params.action,
+          delta: params.delta,
+          totalBefore: params.totalBefore,
+          totalAfter: params.totalAfter,
+          spot: params.spot,
+          notes: params.notes,
+        },
+        label: `Simpan Cek ${params.kodeStok}`,
+      });
+    } catch {
+      // Non-blocking audit log so user can continue counting
+    }
   };
 
-  // Apply + or - adjustment on an item during stock check
+  // Stage + or - adjustment on an item (locked to this item until saved)
   const applyStep = (kodeStok: string, mode: 'add' | 'subtract', amount: number) => {
     if (!effectiveLocationId) {
       setError('Pilih lokasi pengecekan terlebih dahulu sebelum mengubah stok.');
       return;
     }
+    if (!guardActiveEdit(kodeStok)) return;
+
     const cleanAmount = Math.round(amount);
     if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) return;
 
@@ -401,14 +434,25 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     const awal = getFisikAwal(kodeStok);
     const existing = tallies[kodeStok];
     const currentTotal = existing ? sumSteps(existing.steps) : null;
-    const item = itemByCode.get(kodeStok);
+
+    const ensureEditStarted = (baselineTotal: number) => {
+      if (!activeEdit) {
+        setActiveEdit({
+          kodeStok,
+          prevTally: existing
+            ? { fisikAwal: existing.fisikAwal, steps: [...existing.steps] }
+            : null,
+          totalBefore: baselineTotal,
+        });
+      }
+    };
 
     if (mode === 'add') {
       const before = currentTotal ?? 0;
       const clampedAdd = Math.min(SCHEMA_LIMITS.maxQty - before, cleanAmount);
       if (clampedAdd <= 0) return;
-      const after = before + clampedAdd;
 
+      ensureEditStarted(before);
       setTallies((prev) => {
         const cur = prev[kodeStok] || { fisikAwal: awal, steps: [] };
         return {
@@ -423,18 +467,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
         };
       });
 
-      setLastActionBanner(
-        `+${clampedAdd.toLocaleString('id-ID')} ${item?.unit || 'PCS'} pada ${kodeStok} — ${item?.name || ''}${spot ? ` (${spot})` : ''} · Total cek: ${after.toLocaleString('id-ID')}`
-      );
+      setLastActionBanner(null);
       setError(null);
-      recordStepAuditLog({
-        kodeStok,
-        action: 'add',
-        delta: clampedAdd,
-        totalBefore: before,
-        totalAfter: after,
-        spot,
-      });
       return;
     }
 
@@ -445,8 +479,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
         return;
       }
       const effectiveSub = Math.min(currentTotal, cleanAmount);
-      const after = currentTotal - effectiveSub;
 
+      ensureEditStarted(currentTotal);
       setTallies((prev) => {
         const cur = prev[kodeStok];
         if (!cur) return prev;
@@ -462,18 +496,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
         };
       });
 
-      setLastActionBanner(
-        `-${effectiveSub.toLocaleString('id-ID')} ${item?.unit || 'PCS'} pada ${kodeStok} — ${item?.name || ''}${spot ? ` (${spot})` : ''} · Total cek: ${after.toLocaleString('id-ID')}`
-      );
+      setLastActionBanner(null);
       setError(null);
-      recordStepAuditLog({
-        kodeStok,
-        action: 'subtract',
-        delta: -effectiveSub,
-        totalBefore: currentTotal,
-        totalAfter: after,
-        spot,
-      });
     } else {
       // First action is subtract: start from Fisik Awal so user can deduct directly
       if (awal <= 0) {
@@ -481,8 +505,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
         return;
       }
       const effectiveSub = Math.min(awal, cleanAmount);
-      const after = awal - effectiveSub;
 
+      ensureEditStarted(awal);
       setTallies((prev) => ({
         ...prev,
         [kodeStok]: {
@@ -494,22 +518,13 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
         },
       }));
 
-      setLastActionBanner(
-        `-${effectiveSub.toLocaleString('id-ID')} ${item?.unit || 'PCS'} dari stok awal ${kodeStok} — ${item?.name || ''}${spot ? ` (${spot})` : ''} · Total cek: ${after.toLocaleString('id-ID')}`
-      );
+      setLastActionBanner(null);
       setError(null);
-      recordStepAuditLog({
-        kodeStok,
-        action: 'subtract',
-        delta: -effectiveSub,
-        totalBefore: awal,
-        totalAfter: after,
-        spot,
-      });
     }
   };
 
   const handleCardCustomApply = (kodeStok: string, mode: 'add' | 'subtract') => {
+    if (!guardActiveEdit(kodeStok)) return;
     const raw = cardQtyInput[kodeStok] ?? '';
     const parsed = Math.round(Number(raw));
     if (!Number.isFinite(parsed) || parsed <= 0) {
@@ -520,24 +535,108 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     setCardQtyInput((prev) => ({ ...prev, [kodeStok]: '' }));
   };
 
+  const handleSaveActiveItem = async () => {
+    if (!activeEdit || savingItem) return;
+    const { kodeStok, prevTally, totalBefore } = activeEdit;
+    const current = tallies[kodeStok] || null;
+    const item = itemByCode.get(kodeStok);
+    const totalAfter = current ? sumSteps(current.steps) : 0;
+    const netDelta = totalAfter - totalBefore;
+
+    const latestSpot =
+      [...(current?.steps || [])]
+        .reverse()
+        .find((s) => s.spot && s.spot !== 'Fisik awal' && s.spot !== 'Tersimpan')?.spot ||
+      (cardSpotInput[kodeStok] || '').trim().slice(0, 60);
+
+    const notes = current ? formatBreakdownNotes(current.steps) : 'Reset hitungan barang';
+
+    setSavingItem(true);
+    try {
+      if (netDelta !== 0 || (!prevTally && Boolean(current))) {
+        await recordSavedItemAuditLog({
+          kodeStok,
+          action: netDelta < 0 ? 'subtract' : 'add',
+          delta: netDelta,
+          totalBefore,
+          totalAfter,
+          spot: latestSpot,
+          notes,
+        });
+      }
+
+      setActiveEdit(null);
+      setError(null);
+      setCardQtyInput((prev) => ({ ...prev, [kodeStok]: '' }));
+
+      const deltaText =
+        netDelta > 0
+          ? `+${netDelta.toLocaleString('id-ID')}`
+          : netDelta.toLocaleString('id-ID');
+      setLastActionBanner(
+        `Tersimpan: ${kodeStok} — ${item?.name || ''} · Hasil cek: ${totalAfter.toLocaleString('id-ID')} ${item?.unit || 'PCS'} (${deltaText}) · Silakan lanjut ke barang berikutnya.`
+      );
+    } finally {
+      setSavingItem(false);
+    }
+  };
+
+  const handleCancelActiveItem = () => {
+    if (!activeEdit || savingItem) return;
+    const { kodeStok, prevTally } = activeEdit;
+    setTallies((prev) => {
+      if (prevTally) {
+        return { ...prev, [kodeStok]: prevTally };
+      }
+      const copy = { ...prev };
+      delete copy[kodeStok];
+      return copy;
+    });
+    setCardQtyInput((prev) => ({ ...prev, [kodeStok]: '' }));
+    setActiveEdit(null);
+    setError(null);
+  };
+
   const removeTallyStep = (kodeStok: string, stepId: string) => {
+    if (!guardActiveEdit(kodeStok)) return;
+    const existing = tallies[kodeStok];
+    if (!existing) return;
+
+    const nextSteps = existing.steps.filter((s) => s.id !== stepId);
+
+    if (!activeEdit) {
+      if (nextSteps.length > 0) {
+        setActiveEdit({
+          kodeStok,
+          prevTally: { fisikAwal: existing.fisikAwal, steps: [...existing.steps] },
+          totalBefore: sumSteps(existing.steps),
+        });
+      }
+    } else if (nextSteps.length === 0 && !activeEdit.prevTally) {
+      setActiveEdit(null);
+    }
+
     setTallies((prev) => {
       const cur = prev[kodeStok];
       if (!cur) return prev;
-      const nextSteps = cur.steps.filter((s) => s.id !== stepId);
-      if (nextSteps.length === 0) {
+      const updated = cur.steps.filter((s) => s.id !== stepId);
+      if (updated.length === 0) {
         const copy = { ...prev };
         delete copy[kodeStok];
         return copy;
       }
       return {
         ...prev,
-        [kodeStok]: { ...cur, steps: nextSteps },
+        [kodeStok]: { ...cur, steps: updated },
       };
     });
   };
 
   const clearItemTally = (kodeStok: string) => {
+    if (!guardActiveEdit(kodeStok)) return;
+    if (activeEdit && activeEdit.kodeStok === kodeStok) {
+      setActiveEdit(null);
+    }
     setTallies((prev) => {
       const copy = { ...prev };
       delete copy[kodeStok];
@@ -548,19 +647,76 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   // Build visible item list for the 3x5 photo grid
   const checkedCodes = useMemo(() => Object.keys(tallies), [tallies]);
 
+  const savedEntryByCode = useMemo(() => {
+    const map = new Map<string, number>();
+    if (existingSavedSession) {
+      for (const entry of existingSavedSession.entries) {
+        map.set(entry.kodeStok, entry.fisikAwal);
+      }
+    }
+    return map;
+  }, [existingSavedSession]);
+
   const locationItems = useMemo(() => {
     if (!effectiveLocationId) return [];
     const inLoc = uniqueItems.filter((it) => {
       const hasLedger = ledgerByKey.has(`${it.kodeStok}__${effectiveLocationId}`);
-      return hasLedger || Boolean(tallies[it.kodeStok]);
+      return hasLedger || Boolean(tallies[it.kodeStok]) || savedEntryByCode.has(it.kodeStok);
     });
     return inLoc.length > 0 ? inLoc : uniqueItems;
-  }, [uniqueItems, effectiveLocationId, ledgerByKey, tallies]);
+  }, [uniqueItems, effectiveLocationId, ledgerByKey, tallies, savedEntryByCode]);
+
+  const baseScopeItems = useMemo(() => {
+    if (scopeFilter === 'checked') {
+      return checkedCodes
+        .map((c) => itemByCode.get(c))
+        .filter((it): it is InventoryItem => Boolean(it));
+    }
+    if (scopeFilter === 'all_master') {
+      return uniqueItems;
+    }
+    return locationItems;
+  }, [scopeFilter, checkedCodes, itemByCode, uniqueItems, locationItems]);
+
+  const hasPrevStockForItem = (kodeStok: string): boolean => {
+    const existing = tallies[kodeStok];
+    if (existing) return existing.fisikAwal > 0;
+    const savedAwal = savedEntryByCode.get(kodeStok);
+    if (savedAwal !== undefined) return savedAwal > 0;
+    const ledger = effectiveLocationId
+      ? ledgerByKey.get(`${kodeStok}__${effectiveLocationId}`)
+      : undefined;
+    return ledger ? ledger.fisik > 0 : false;
+  };
+
+  const hasSelisihForItem = (kodeStok: string): boolean => {
+    const entry = tallies[kodeStok];
+    if (!entry) return false;
+    return sumSteps(entry.steps) !== entry.fisikAwal;
+  };
+
+  const prevStockCount = useMemo(
+    () => baseScopeItems.filter((it) => hasPrevStockForItem(it.kodeStok)).length,
+    [baseScopeItems, tallies, savedEntryByCode, effectiveLocationId, ledgerByKey]
+  );
+
+  const selisihCount = useMemo(
+    () => baseScopeItems.filter((it) => hasSelisihForItem(it.kodeStok)).length,
+    [baseScopeItems, tallies]
+  );
 
   // Search works across ALL master items so searching any item immediately surfaces it,
-  // prioritizing exact Kode Stok matches and items already stocked at this location.
+  // prioritizing exact Kode Stok matches and items already stocked at this location,
+  // while respecting active "Ada Stok Sebelumnya" and "Masih Selisih" filters.
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const applyStockFilters = (list: InventoryItem[]) =>
+      list.filter((it) => {
+        if (onlyPrevStock && !hasPrevStockForItem(it.kodeStok)) return false;
+        if (onlySelisih && !hasSelisihForItem(it.kodeStok)) return false;
+        return true;
+      });
+
     if (q) {
       const pool =
         scopeFilter === 'checked'
@@ -569,7 +725,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
               .filter((it): it is InventoryItem => Boolean(it))
           : uniqueItems;
 
-      const matches = pool.filter(
+      const matches = applyStockFilters(pool).filter(
         (it) =>
           it.kodeStok.toLowerCase().includes(q) ||
           it.name.toLowerCase().includes(q) ||
@@ -591,24 +747,20 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       });
     }
 
-    if (scopeFilter === 'checked') {
-      return checkedCodes
-        .map((c) => itemByCode.get(c))
-        .filter((it): it is InventoryItem => Boolean(it));
-    }
-    if (scopeFilter === 'all_master') {
-      return uniqueItems;
-    }
-    return locationItems;
+    return applyStockFilters(baseScopeItems);
   }, [
     scopeFilter,
+    onlyPrevStock,
+    onlySelisih,
     checkedCodes,
     itemByCode,
     uniqueItems,
-    locationItems,
+    baseScopeItems,
     searchQuery,
     effectiveLocationId,
     ledgerByKey,
+    tallies,
+    savedEntryByCode,
   ]);
 
   // 15 items per page (3 x 5 photo grid)
@@ -715,10 +867,14 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   }, [opnameLogs, logLocFilter, logActionFilter, logDateRange, logSearch]);
 
   const handleSelectLocation = (locId: string) => {
+    if (effectiveLocationId && locId !== effectiveLocationId && !guardActiveEdit()) return;
     setSelectedLocationId(locId);
     setCompletedSummary(null);
     setSearchQuery('');
     setScopeFilter('location');
+    setOnlyPrevStock(false);
+    setOnlySelisih(false);
+    setActiveEdit(null);
     setCurrentPage(1);
     setError(null);
   };
@@ -729,12 +885,21 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     setLastActionBanner(null);
     setConfirmReset(false);
     setDraftRestored(false);
+    setActiveEdit(null);
     clearDraft(effectiveLocationId, checkDate);
   };
 
   const handleOpenFinishModal = () => {
     if (!effectiveLocationId) {
       setError('Pilih lokasi pengecekan terlebih dahulu.');
+      return;
+    }
+    if (activeEdit) {
+      const activeItem = itemByCode.get(activeEdit.kodeStok);
+      setError(
+        `Simpan perubahan pada ${activeEdit.kodeStok}${activeItem ? ` — ${activeItem.name}` : ''} terlebih dahulu sebelum menyelesaikan opname.`
+      );
+      gridTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       return;
     }
     if (checkedCodes.length === 0) {
@@ -896,6 +1061,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  if (!guardActiveEdit()) return;
                   setSelectedLocationId('');
                   setCompletedSummary(null);
                   setSearchQuery('');
@@ -1314,7 +1480,10 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                   value={{ start: checkDate, end: checkDate }}
                   onChange={(next) => {
                     const chosen = next.end || next.start;
-                    if (chosen) setCheckDate(chosen);
+                    if (chosen && chosen !== checkDate) {
+                      if (!guardActiveEdit()) return;
+                      setCheckDate(chosen);
+                    }
                   }}
                   highlightedDates={locationSessionDates}
                 />
@@ -1395,8 +1564,27 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                 {selectedLocation?.code} · {checkDate}
               </div>
             </div>
-            <div className="p-4">
-              <div className="text-xs font-medium text-slate-500">Selisih vs Fisik Awal</div>
+            <button
+              type="button"
+              onClick={() => {
+                if (kpi.diffItems > 0 || onlySelisih) {
+                  setOnlySelisih((v) => !v);
+                }
+              }}
+              className={`p-4 text-left transition-colors ${
+                kpi.diffItems > 0 || onlySelisih
+                  ? 'hover:bg-amber-50/50 cursor-pointer'
+                  : 'cursor-default'
+              } ${onlySelisih ? 'bg-amber-50/70' : ''}`}
+            >
+              <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-500">
+                <span>Selisih vs Fisik Awal</span>
+                {kpi.diffItems > 0 && (
+                  <span className="text-[11px] font-semibold text-amber-700">
+                    {onlySelisih ? 'Filter aktif' : 'Filter selisih →'}
+                  </span>
+                )}
+              </div>
               <div
                 className={`mt-1 text-2xl font-mono tabular-nums font-bold ${
                   kpi.checkedItems === 0
@@ -1415,10 +1603,82 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                     : kpi.netSelisih.toLocaleString('id-ID')}
               </div>
               <div className="mt-0.5 text-[11px] text-slate-500">
-                {kpi.diffItems} item berbeda dari awal
+                {kpi.diffItems} item masih selisih
               </div>
-            </div>
+            </button>
           </div>
+
+          {/* Active Unsaved Item Lock Banner */}
+          {activeEdit && (() => {
+            const editItem = itemByCode.get(activeEdit.kodeStok);
+            const editTally = tallies[activeEdit.kodeStok] || null;
+            const editTotal = editTally ? sumSteps(editTally.steps) : 0;
+            const editAwal = getFisikAwal(activeEdit.kodeStok);
+            const editDiff = editTotal - editAwal;
+            const isVisibleOnPage = paginatedItems.some((i) => i.kodeStok === activeEdit.kodeStok);
+
+            return (
+              <div className="rounded-xl border border-blue-300 bg-blue-50 px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                  <Lock className="w-4 h-4 text-blue-700 shrink-0 mt-0.5 sm:mt-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-blue-950">
+                      Sedang menginput{' '}
+                      <span className="font-mono">{activeEdit.kodeStok}</span>
+                      {editItem ? ` — ${editItem.name}` : ''} (Belum Disimpan)
+                    </div>
+                    <div className="text-xs text-blue-800 mt-0.5">
+                      Hasil cek sementara:{' '}
+                      <span className="font-mono font-bold">
+                        {editTotal.toLocaleString('id-ID')}
+                      </span>{' '}
+                      · Selisih:{' '}
+                      <span className="font-mono font-semibold">
+                        {editDiff > 0
+                          ? `+${editDiff.toLocaleString('id-ID')}`
+                          : editDiff.toLocaleString('id-ID')}
+                      </span>{' '}
+                      · Simpan barang ini dulu sebelum menambah atau mengurangi barang lain.
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {!isVisibleOnPage && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOnlyPrevStock(false);
+                        setOnlySelisih(false);
+                        setScopeFilter('location');
+                        setSearchQuery(activeEdit.kodeStok);
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium text-blue-900 bg-white border border-blue-200 hover:bg-blue-100/70 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      Lihat Barang Ini
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={savingItem}
+                    onClick={handleCancelActiveItem}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingItem}
+                    onClick={() => void handleSaveActiveItem()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {savingItem ? 'Menyimpan...' : 'Simpan Barang Ini'}
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {error && (
             <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800 flex items-center justify-between gap-2">
@@ -1434,7 +1694,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             </div>
           )}
 
-          {lastActionBanner && (
+          {lastActionBanner && !activeEdit && (
             <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 flex items-center justify-between gap-3 text-xs font-medium text-emerald-900">
               <div className="flex items-center gap-2 min-w-0">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
@@ -1451,46 +1711,106 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             </div>
           )}
 
-          {/* Scope Tabs + Top Quick Prev/Next Controls */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg self-start">
+          {/* Scope Tabs, Stock/Selisih Filters + Top Quick Prev/Next Controls */}
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setScopeFilter('location')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    scopeFilter === 'location'
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Barang Lokasi Ini ({locationItems.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScopeFilter('all_master')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    scopeFilter === 'all_master'
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Semua Master ({uniqueItems.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScopeFilter('checked')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    scopeFilter === 'checked'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Sudah Dicek ({checkedCodes.length})
+                </button>
+              </div>
+
               <button
                 type="button"
-                onClick={() => setScopeFilter('location')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  scopeFilter === 'location'
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-600 hover:text-slate-900'
+                onClick={() => setOnlyPrevStock((v) => !v)}
+                aria-pressed={onlyPrevStock}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  onlyPrevStock
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                Barang Lokasi Ini ({locationItems.length})
+                <Filter className="w-3.5 h-3.5" />
+                Ada Stok Sebelumnya ({prevStockCount})
               </button>
+
               <button
                 type="button"
-                onClick={() => setScopeFilter('all_master')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  scopeFilter === 'all_master'
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-600 hover:text-slate-900'
+                onClick={() => setOnlySelisih((v) => !v)}
+                aria-pressed={onlySelisih}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  onlySelisih
+                    ? 'bg-amber-50 border-amber-300 text-amber-900'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                Semua Master ({uniqueItems.length})
+                <AlertTriangle
+                  className={`w-3.5 h-3.5 ${
+                    onlySelisih || selisihCount > 0 ? 'text-amber-600' : 'text-slate-400'
+                  }`}
+                />
+                <span>
+                  Masih Selisih (
+                  <span
+                    className={
+                      selisihCount > 0 && !onlySelisih
+                        ? 'font-mono font-semibold text-amber-700'
+                        : 'font-mono'
+                    }
+                  >
+                    {selisihCount}
+                  </span>
+                  )
+                </span>
               </button>
-              <button
-                type="button"
-                onClick={() => setScopeFilter('checked')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  scopeFilter === 'checked'
-                    ? 'bg-blue-600 text-white'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Sudah Dicek ({checkedCodes.length})
-              </button>
+
+              {(onlyPrevStock || onlySelisih) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOnlyPrevStock(false);
+                    setOnlySelisih(false);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-slate-500 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Reset Filter
+                </button>
+              )}
             </div>
 
             {filteredItems.length > 0 && (
-              <div className="flex items-center gap-3 text-xs text-slate-600">
+              <div className="flex items-center gap-3 text-xs text-slate-600 shrink-0">
                 <span>
                   Halaman{' '}
                   <span className="font-mono font-semibold text-slate-900">{safePage}</span> /{' '}
@@ -1528,22 +1848,44 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-2">
               <p className="text-sm font-medium text-slate-900">
                 {searchQuery.trim()
-                  ? `Barang "${searchQuery.trim()}" tidak ditemukan.`
-                  : 'Tidak ada barang yang ditampilkan untuk filter ini.'}
+                  ? `Barang "${searchQuery.trim()}" tidak ditemukan pada filter aktif.`
+                  : onlySelisih
+                    ? 'Tidak ada barang yang masih selisih saat ini.'
+                    : onlyPrevStock
+                      ? 'Belum ada barang dengan stok sebelumnya (> 0) pada pilihan ini.'
+                      : 'Tidak ada barang yang ditampilkan untuk filter ini.'}
               </p>
               <p className="text-xs text-slate-500">
-                {searchQuery.trim()
-                  ? 'Periksa kembali Kode Stok atau nama barang yang dicari.'
-                  : 'Tambahkan barang baru di Master Barang atau pilih tab "Semua Master".'}
+                {onlySelisih
+                  ? 'Semua barang yang sudah dicek sesuai dengan Stok Awal, atau belum ada hasil cek yang memiliki selisih.'
+                  : searchQuery.trim()
+                    ? 'Periksa kembali Kode Stok/nama barang atau matikan filter aktif untuk mencari di seluruh katalog.'
+                    : 'Nonaktifkan filter aktif atau pilih tab "Semua Master" untuk melihat seluruh barang.'}
               </p>
-              {searchQuery.trim() && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  className="mt-2 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
-                >
-                  Tampilkan Semua 3×5
-                </button>
+              {(searchQuery.trim() || onlyPrevStock || onlySelisih) && (
+                <div className="pt-2 flex flex-wrap items-center justify-center gap-2">
+                  {(onlyPrevStock || onlySelisih) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOnlyPrevStock(false);
+                        setOnlySelisih(false);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+                    >
+                      Matikan Filter Aktif
+                    </button>
+                  )}
+                  {searchQuery.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+                    >
+                      Hapus Pencarian
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           ) : (
@@ -1556,12 +1898,20 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                 const qtyVal = cardQtyInput[item.kodeStok] ?? '';
                 const spotVal = cardSpotInput[item.kodeStok] ?? '';
                 const isSpotExpanded = expandedSpotCard === item.kodeStok;
+                const isEditingThis = activeEdit?.kodeStok === item.kodeStok;
+                const isLockedByOther = Boolean(activeEdit && activeEdit.kodeStok !== item.kodeStok);
 
                 return (
                   <article
                     key={item.kodeStok}
                     className={`bg-white border rounded-xl overflow-hidden flex flex-col transition-colors ${
-                      tally ? 'border-blue-400' : 'border-slate-200'
+                      isEditingThis
+                        ? 'border-blue-500 ring-2 ring-blue-500/20'
+                        : tally
+                          ? selisih !== null && selisih !== 0
+                            ? 'border-amber-400'
+                            : 'border-emerald-400'
+                          : 'border-slate-200'
                     }`}
                   >
                     {/* Top Product Photo with Clean Scrim Metadata */}
@@ -1576,11 +1926,23 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                         <span className="font-mono text-xs font-semibold text-white tracking-tight">
                           {item.kodeStok}
                         </span>
-                        {tally && (
+                        {isEditingThis ? (
                           <span className="text-[11px] font-semibold text-blue-200 whitespace-nowrap">
-                            Dicek {tally.steps.length}×
+                            Belum Disimpan
                           </span>
-                        )}
+                        ) : tally ? (
+                          <span
+                            className={`text-[11px] font-semibold whitespace-nowrap ${
+                              selisih !== null && selisih !== 0
+                                ? 'text-amber-200'
+                                : 'text-emerald-200'
+                            }`}
+                          >
+                            {selisih !== null && selisih !== 0
+                              ? `Selisih ${selisih > 0 ? `+${selisih.toLocaleString('id-ID')}` : selisih.toLocaleString('id-ID')}`
+                              : `Sesuai · ${tally.steps.length}×`}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
 
@@ -1637,64 +1999,87 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                       </div>
 
                       {/* Quick - / + Stepper Buttons */}
-                      <div className="grid grid-cols-4 gap-1.5">
+                      <div className={`grid grid-cols-4 gap-1.5 ${isLockedByOther ? 'opacity-50' : ''}`}>
                         <button
                           type="button"
                           onClick={() => applyStep(item.kodeStok, 'subtract', 5)}
-                          className="py-2 text-xs font-mono font-semibold text-red-700 bg-red-50/70 border border-red-200 hover:bg-red-100 rounded-md transition-colors cursor-pointer"
+                          className={`py-2 text-xs font-mono font-semibold text-red-700 bg-red-50/70 border border-red-200 hover:bg-red-100 rounded-md transition-colors ${
+                            isLockedByOther ? 'cursor-not-allowed' : 'cursor-pointer'
+                          }`}
                         >
                           -5
                         </button>
                         <button
                           type="button"
                           onClick={() => applyStep(item.kodeStok, 'subtract', 1)}
-                          className="py-2 text-xs font-mono font-semibold text-red-700 bg-red-50/70 border border-red-200 hover:bg-red-100 rounded-md transition-colors cursor-pointer"
+                          className={`py-2 text-xs font-mono font-semibold text-red-700 bg-red-50/70 border border-red-200 hover:bg-red-100 rounded-md transition-colors ${
+                            isLockedByOther ? 'cursor-not-allowed' : 'cursor-pointer'
+                          }`}
                         >
                           -1
                         </button>
                         <button
                           type="button"
                           onClick={() => applyStep(item.kodeStok, 'add', 1)}
-                          className="py-2 text-xs font-mono font-semibold text-blue-700 bg-blue-50/70 border border-blue-200 hover:bg-blue-100 rounded-md transition-colors cursor-pointer"
+                          className={`py-2 text-xs font-mono font-semibold text-blue-700 bg-blue-50/70 border border-blue-200 hover:bg-blue-100 rounded-md transition-colors ${
+                            isLockedByOther ? 'cursor-not-allowed' : 'cursor-pointer'
+                          }`}
                         >
                           +1
                         </button>
                         <button
                           type="button"
                           onClick={() => applyStep(item.kodeStok, 'add', 5)}
-                          className="py-2 text-xs font-mono font-semibold text-blue-700 bg-blue-50/70 border border-blue-200 hover:bg-blue-100 rounded-md transition-colors cursor-pointer"
+                          className={`py-2 text-xs font-mono font-semibold text-blue-700 bg-blue-50/70 border border-blue-200 hover:bg-blue-100 rounded-md transition-colors ${
+                            isLockedByOther ? 'cursor-not-allowed' : 'cursor-pointer'
+                          }`}
                         >
                           +5
                         </button>
                       </div>
 
                       {/* Custom Add / Subtract Input Row */}
-                      <div className="flex items-center gap-1.5">
+                      <div className={`flex items-center gap-1.5 ${isLockedByOther ? 'opacity-50' : ''}`}>
                         <input
                           type="number"
                           min={1}
                           max={SCHEMA_LIMITS.maxQty}
+                          readOnly={isLockedByOther}
                           value={qtyVal}
-                          onChange={(e) =>
+                          onFocus={() => {
+                            if (isLockedByOther) guardActiveEdit(item.kodeStok);
+                          }}
+                          onChange={(e) => {
+                            if (isLockedByOther) return;
                             setCardQtyInput((prev) => ({
                               ...prev,
                               [item.kodeStok]: e.target.value,
-                            }))
-                          }
+                            }));
+                          }}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') {
                               e.preventDefault();
                               handleCardCustomApply(item.kodeStok, 'add');
                             }
                           }}
-                          placeholder="Jumlah..."
-                          className="flex-1 min-w-0 px-2.5 py-2 text-xs font-mono tabular-nums border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
+                          placeholder={
+                            isLockedByOther && activeEdit
+                              ? `Simpan ${activeEdit.kodeStok} dulu...`
+                              : 'Jumlah...'
+                          }
+                          className="flex-1 min-w-0 px-2.5 py-2 text-xs font-mono tabular-nums border border-slate-200 rounded-md focus:outline-none focus:border-blue-600 read-only:bg-slate-50"
                         />
                         <button
                           type="button"
                           onClick={() => handleCardCustomApply(item.kodeStok, 'subtract')}
-                          title="Kurangi stok pengecekan"
-                          className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-md transition-colors shrink-0 cursor-pointer"
+                          title={
+                            isLockedByOther
+                              ? 'Simpan barang sebelumnya terlebih dahulu'
+                              : 'Kurangi stok pengecekan'
+                          }
+                          className={`inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-md transition-colors shrink-0 ${
+                            isLockedByOther ? 'cursor-not-allowed' : 'cursor-pointer'
+                          }`}
                         >
                           <Minus className="w-3.5 h-3.5" />
                           Kurang
@@ -1702,13 +2087,42 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                         <button
                           type="button"
                           onClick={() => handleCardCustomApply(item.kodeStok, 'add')}
-                          title="Tambah stok pengecekan"
-                          className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md transition-colors shrink-0 cursor-pointer"
+                          title={
+                            isLockedByOther
+                              ? 'Simpan barang sebelumnya terlebih dahulu'
+                              : 'Tambah stok pengecekan'
+                          }
+                          className={`inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md transition-colors shrink-0 ${
+                            isLockedByOther ? 'cursor-not-allowed' : 'cursor-pointer'
+                          }`}
                         >
                           <Plus className="w-3.5 h-3.5" />
                           Tambah
                         </button>
                       </div>
+
+                      {/* Save / Cancel Bar for the Active Edited Item */}
+                      {isEditingThis && (
+                        <div className="flex items-center gap-1.5 pt-1">
+                          <button
+                            type="button"
+                            disabled={savingItem}
+                            onClick={() => void handleSaveActiveItem()}
+                            className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-md disabled:opacity-50 transition-colors cursor-pointer"
+                          >
+                            <Save className="w-3.5 h-3.5" />
+                            {savingItem ? 'Menyimpan...' : 'Simpan Barang Ini'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingItem}
+                            onClick={handleCancelActiveItem}
+                            className="px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md disabled:opacity-50 transition-colors cursor-pointer"
+                          >
+                            Batal
+                          </button>
+                        </div>
+                      )}
 
                       {/* Optional Spot Note Toggle + Clear Item Tally */}
                       <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-100">
@@ -1725,11 +2139,13 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                               ? `Titik: ${spotVal}`
                               : '+ Catatan titik/rak'}
                         </button>
-                        {tally && (
+                        {tally && !isEditingThis && (
                           <button
                             type="button"
                             onClick={() => clearItemTally(item.kodeStok)}
-                            className="inline-flex items-center gap-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                            className={`inline-flex items-center gap-1 text-slate-400 hover:text-red-600 ${
+                              isLockedByOther ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                            }`}
                             title="Reset hitungan barang ini"
                           >
                             <Trash2 className="w-3 h-3" />
