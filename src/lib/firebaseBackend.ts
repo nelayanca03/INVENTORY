@@ -901,19 +901,33 @@ export function subscribeFirebaseLiveSnapshot(
 
 type BatchOp = (batch: ReturnType<typeof writeBatch>) => void;
 
-async function commitChunkedBatches(ops: BatchOp[], pathLabel: string): Promise<void> {
-  const CHUNK_SIZE = 400;
-  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
-    const batch = writeBatch(db);
-    const slice = ops.slice(i, i + CHUNK_SIZE);
-    for (const op of slice) {
-      op(batch);
-    }
-    try {
-      await batch.commit();
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, pathLabel);
-    }
+async function commitChunkedBatches(
+  ops: BatchOp[],
+  pathLabel: string,
+  options?: { chunkSize?: number; concurrency?: number }
+): Promise<void> {
+  if (ops.length === 0) return;
+  const chunkSize = Math.max(1, Math.min(400, options?.chunkSize ?? 400));
+  const concurrency = Math.max(1, Math.min(8, options?.concurrency ?? 1));
+  const chunks: BatchOp[][] = [];
+  for (let i = 0; i < ops.length; i += chunkSize) {
+    chunks.push(ops.slice(i, i + chunkSize));
+  }
+  for (let i = 0; i < chunks.length; i += concurrency) {
+    const wave = chunks.slice(i, i + concurrency);
+    await Promise.all(
+      wave.map(async (slice) => {
+        const batch = writeBatch(db);
+        for (const op of slice) {
+          op(batch);
+        }
+        try {
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, pathLabel);
+        }
+      })
+    );
   }
 }
 
@@ -2250,10 +2264,18 @@ export async function handleFirebaseMutation(
       }
     }
 
+    // Commit per-item stock/log/mutation ops in small batches (<= 15 ops) so each batch stays
+    // strictly below Firestore's 20 existsAfter()/get() security-rule lookup limit per writeBatch.
+    await commitChunkedBatches(ops, `opname_sessions/${sessionId}`, {
+      chunkSize: 15,
+      concurrency: 4,
+    });
+
     const boundedEntries = Array.from(mergedMap.values()).slice(0, 500);
     const sessionRef = doc(db, 'opname_sessions', sessionId);
+    const sessionFinalOps: BatchOp[] = [];
     if (existingSessionSnap.exists()) {
-      ops.push((b) =>
+      sessionFinalOps.push((b) =>
         b.update(sessionRef, {
           entries: boundedEntries,
           notes: sessionNotes,
@@ -2263,7 +2285,7 @@ export async function handleFirebaseMutation(
         })
       );
     } else {
-      ops.push((b) =>
+      sessionFinalOps.push((b) =>
         b.set(sessionRef, {
           locationId,
           checkDate,
@@ -2278,7 +2300,7 @@ export async function handleFirebaseMutation(
     }
 
     if (dedupId) {
-      ops.push((b) =>
+      sessionFinalOps.push((b) =>
         b.set(doc(db, 'processed_ops', dedupId), {
           opId: dedupId,
           orgId: ORG_ID,
@@ -2288,7 +2310,7 @@ export async function handleFirebaseMutation(
       );
     }
 
-    await commitChunkedBatches(ops, `opname_sessions/${sessionId}`);
+    await commitChunkedBatches(sessionFinalOps, `opname_sessions/${sessionId}`);
     return { checkedCount, changedCount };
   }
 
@@ -2816,9 +2838,11 @@ export async function handleFirebaseMutation(
       importedCount++;
     }
 
-    // Commit items FIRST so stock_levels existsAfter(/items/{itemDocId}) always succeeds
-    await commitChunkedBatches(itemOps, 'items');
-    await commitChunkedBatches(stockOps, 'stock_levels');
+    // Commit items FIRST so stock_levels existsAfter(/items/{itemDocId}) always succeeds.
+    // stock_levels creates perform 1 existsAfter(/items/{itemDocId}) per distinct item, so keep
+    // each stock_levels writeBatch <= 15 ops (staying strictly below Firestore's 20 rule lookups/batch limit).
+    await commitChunkedBatches(itemOps, 'items', { chunkSize: 350, concurrency: 2 });
+    await commitChunkedBatches(stockOps, 'stock_levels', { chunkSize: 15, concurrency: 5 });
 
     const uniqueCodes = Array.from(batchAfterByCode.keys());
     const offlineAudit = extractOfflineAuditMeta(body);
@@ -2830,7 +2854,9 @@ export async function handleFirebaseMutation(
         totalQtyBefore += batchBeforeByCode.get(code) ?? 0;
         totalQtyAfter += batchAfterByCode.get(code) ?? 0;
       }
-      const totalDelta = totalQtyAfter - totalQtyBefore;
+      const safeQtyBefore = Math.min(10_000_000, Math.max(0, totalQtyBefore));
+      const safeQtyAfter = Math.min(10_000_000, Math.max(0, totalQtyAfter));
+      const safeDelta = safeQtyAfter - safeQtyBefore;
       const isSingle = uniqueCodes.length === 1;
       const sampleCodes =
         uniqueCodes.slice(0, 4).join(', ') +
@@ -2848,15 +2874,15 @@ export async function handleFirebaseMutation(
           ).slice(0, 140),
           locationId: targetLocationId,
           type: 'import',
-          qtyBefore: Math.min(10_000_000, totalQtyBefore),
-          delta: Math.max(-10_000_000, Math.min(10_000_000, totalDelta)),
-          qtyAfter: Math.min(10_000_000, totalQtyAfter),
+          qtyBefore: safeQtyBefore,
+          delta: safeDelta,
+          qtyAfter: safeQtyAfter,
           referenceCode: batchRef,
           transferId: '',
           notes: (isSingle
             ? mode === 'add'
-              ? `Import tambah (+${totalDelta})`
-              : `Import Opname Qty = ${totalQtyAfter}`
+              ? `Import tambah (+${safeDelta})`
+              : `Import Opname Qty = ${safeQtyAfter}`
             : `Rekap ${uniqueCodes.length} barang (${mode === 'add' ? 'Tambah Stok' : 'Set Opname Qty'}): ${sampleCodes}`
           ).slice(0, 300),
           orgId: ORG_ID,

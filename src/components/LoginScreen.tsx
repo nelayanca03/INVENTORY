@@ -27,6 +27,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         setError('Jendela login Google ditutup sebelum selesai. Silakan coba lagi.');
       } else if (raw.includes('popup-blocked')) {
         setError('Popup login diblokir browser. Izinkan popup untuk situs ini lalu coba kembali.');
+      } else if (raw.includes('unauthorized-domain')) {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        setError(
+          `Domain "${host}" belum terdaftar di Authorized domains Firebase Authentication. Tambahkan domain ini di Firebase Console → Authentication → Settings → Authorized domains, lalu muat ulang halaman.`
+        );
       } else {
         setError(formatErrorMessage(err, 'Gagal masuk dengan akun Google. Silakan coba lagi.'));
       }
