@@ -97,7 +97,7 @@ export async function fetchSnapshot(): Promise<AppSnapshot> {
  * Never queues confirmation secrets into offline IndexedDB storage.
  */
 export async function sendAuthenticatedMutation<T>(params: {
-  method: 'POST' | 'PATCH';
+  method: 'POST' | 'PATCH' | 'DELETE';
   endpoint: string;
   body: Record<string, unknown>;
 }): Promise<T> {
@@ -128,7 +128,7 @@ function isNetworkFailure(err: unknown): boolean {
 }
 
 export async function mutateOrQueue<T>(params: {
-  method: 'POST' | 'PATCH';
+  method: 'POST' | 'PATCH' | 'DELETE';
   endpoint: string;
   body: Record<string, unknown>;
   label: string;

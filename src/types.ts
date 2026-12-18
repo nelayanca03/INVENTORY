@@ -161,6 +161,21 @@ export interface OpnameLogEntry {
   pendingSync?: boolean;
 }
 
+export interface OpnameLiveEntry {
+  id: string;
+  locationId: string;
+  checkDate: string; // YYYY-MM-DD
+  kodeStok: string;
+  itemName: string;
+  section: string; // Bagian / lantai (e.g. Lantai 1, Gudang, or '')
+  delta: number; // positive (+), negative (-), or 0 (explicit zero check)
+  notes: string;
+  actorId: string;
+  actorName: string;
+  createdAt: string;
+  pendingSync?: boolean;
+}
+
 export interface AppSnapshot {
   seeded: boolean;
   periodLabel: string;
@@ -175,6 +190,7 @@ export interface AppSnapshot {
   stockLevels: StockLedger[];
   opnameSessions: OpnameSession[];
   opnameLogs?: OpnameLogEntry[];
+  opnameLiveEntries?: OpnameLiveEntry[];
   transfers: StockTransfer[];
   mutations: StockMutation[];
   users: UserProfile[];

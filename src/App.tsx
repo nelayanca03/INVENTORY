@@ -8,14 +8,18 @@ import {
   CloudOff,
   FileSpreadsheet,
   Layers,
+  LayoutGrid,
+  Lock,
   LogOut,
   Menu,
   Package,
   Plus,
+  Radio,
   X,
 } from 'lucide-react';
 import {
   ROLE_LABELS,
+  canUserAccessLocation,
   getUserAllowedLocationIds,
   type AppSnapshot,
   type InventoryItem,
@@ -50,7 +54,11 @@ import { setActiveCloudinaryConfig } from './lib/photoCache';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { LoginScreen } from './components/LoginScreen';
 import { InventoryView } from './components/InventoryView';
-import { OpnameCheckView } from './components/OpnameCheckView';
+import {
+  OpnameCheckView,
+  type ActiveOpnameFocus,
+  type OpnameSubView,
+} from './components/OpnameCheckView';
 import { MasterCatalogView } from './components/MasterCatalogView';
 import { TransfersView } from './components/TransfersView';
 import { MutationsView } from './components/MutationsView';
@@ -92,10 +100,45 @@ const EMPTY_SNAPSHOT: AppSnapshot = {
   stockLevels: [],
   opnameSessions: [],
   opnameLogs: [],
+  opnameLiveEntries: [],
   transfers: [],
   mutations: [],
   users: [],
 };
+
+const OPNAME_FOCUS_STORAGE_KEY = 'stoklintas_active_opname_focus_v1';
+
+function loadStoredOpnameFocus(): ActiveOpnameFocus | null {
+  try {
+    const raw = sessionStorage.getItem(OPNAME_FOCUS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ActiveOpnameFocus;
+    if (
+      parsed &&
+      typeof parsed.locationId === 'string' &&
+      parsed.locationId &&
+      typeof parsed.checkDate === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(parsed.checkDate)
+    ) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredOpnameFocus(focus: ActiveOpnameFocus | null): void {
+  try {
+    if (!focus) {
+      sessionStorage.removeItem(OPNAME_FOCUS_STORAGE_KEY);
+    } else {
+      sessionStorage.setItem(OPNAME_FOCUS_STORAGE_KEY, JSON.stringify(focus));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export default function App() {
   const isBrowserOnline = useOnlineStatus();
@@ -108,7 +151,13 @@ export default function App() {
   const [dataLoading, setDataLoading] = useState(false);
   const [pendingOps, setPendingOps] = useState<OfflineQueuedOp[]>([]);
 
-  const [activeTab, setActiveTab] = useState<ViewTab>('inventory');
+  const [activeTab, setActiveTab] = useState<ViewTab>(() =>
+    loadStoredOpnameFocus() ? 'opname' : 'inventory'
+  );
+  const [activeOpnameFocus, setActiveOpnameFocus] = useState<ActiveOpnameFocus | null>(() =>
+    loadStoredOpnameFocus()
+  );
+  const [opnameSubView, setOpnameSubView] = useState<OpnameSubView>('grid');
   const [importTargetPreset, setImportTargetPreset] = useState<'location' | 'master'>('location');
   const [opnamePreset, setOpnamePreset] = useState<{ locationId?: string; checkDate?: string }>({});
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -400,6 +449,9 @@ export default function App() {
   const handleSignOut = async () => {
     setManualOfflineState(false);
     setIsManualOffline(false);
+    setActiveOpnameFocus(null);
+    saveStoredOpnameFocus(null);
+    setOpnameSubView('grid');
     setActiveProfile(null);
     await signOutFirebase();
     setProfile(null);
@@ -410,6 +462,33 @@ export default function App() {
     showToast(message);
     await refreshPendingOps();
   };
+
+  const handleStartOpnameFocus = useCallback((focus: ActiveOpnameFocus) => {
+    setActiveOpnameFocus(focus);
+    saveStoredOpnameFocus(focus);
+    setActiveTab('opname');
+    setOpnameSubView('grid');
+    setMobileMenuOpen(false);
+  }, []);
+
+  const handleExitOpnameFocus = useCallback(() => {
+    setActiveOpnameFocus(null);
+    saveStoredOpnameFocus(null);
+    setOpnameSubView('grid');
+    setMobileMenuOpen(false);
+  }, []);
+
+  // Validate stored Opname Focus Mode against live locations & user permissions
+  useEffect(() => {
+    if (!activeOpnameFocus || !profile || displaySnapshot.locations.length === 0) return;
+    const loc = displaySnapshot.locations.find(
+      (l) => l.id === activeOpnameFocus.locationId && l.active
+    );
+    if (!loc || !canUserAccessLocation(profile, loc.id)) {
+      setActiveOpnameFocus(null);
+      saveStoredOpnameFocus(null);
+    }
+  }, [activeOpnameFocus, profile, displaySnapshot.locations]);
 
   const isCentralAdmin = profile?.role === 'central_admin';
 
@@ -432,8 +511,10 @@ export default function App() {
   }
 
   const visibleNavItems = NAV_ITEMS.filter((item) => !item.adminOnly || isCentralAdmin);
-  const effectiveActiveTab: ViewTab =
-    !isCentralAdmin && (activeTab === 'mutations' || activeTab === 'import_export')
+  const isOpnameFocusActive = Boolean(activeOpnameFocus);
+  const effectiveActiveTab: ViewTab = isOpnameFocusActive
+    ? 'opname'
+    : !isCentralAdmin && (activeTab === 'mutations' || activeTab === 'import_export')
       ? 'inventory'
       : activeTab;
   const currentTabMeta =
@@ -443,9 +524,16 @@ export default function App() {
   const sidebarContent = (
     <div className="flex flex-col h-full">
       <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200 shrink-0">
-        <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
-          StokLintas
-        </span>
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
+            StokLintas
+          </span>
+          {isOpnameFocusActive && (
+            <span className="px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide rounded bg-emerald-100 text-emerald-800">
+              Opname
+            </span>
+          )}
+        </div>
         <button
           type="button"
           onClick={() => setMobileMenuOpen(false)}
@@ -456,29 +544,98 @@ export default function App() {
         </button>
       </div>
 
-      <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-        {visibleNavItems.map((item) => {
-          const Icon = item.icon;
-          const active = effectiveActiveTab === item.id;
-          return (
+      <nav className="flex-1 px-3 py-4 space-y-1.5 overflow-y-auto">
+        {isOpnameFocusActive && activeOpnameFocus ? (
+          <>
+            <div className="px-3 py-2.5 mb-2 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                <Lock className="w-3 h-3 text-blue-600 shrink-0" />
+                <span>Mode Fokus Opname</span>
+              </div>
+              <div className="text-xs font-bold text-slate-900 truncate">
+                {activeOpnameFocus.locationCode} — {activeOpnameFocus.locationName}
+              </div>
+              <div className="text-[11px] font-mono text-slate-500">
+                Tanggal: {activeOpnameFocus.checkDate}
+              </div>
+            </div>
+
             <button
-              key={item.id}
               type="button"
               onClick={() => {
-                setActiveTab(item.id);
+                setOpnameSubView('grid');
                 setMobileMenuOpen(false);
               }}
               className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
-                active
+                opnameSubView === 'grid'
                   ? 'bg-slate-900 text-white'
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
-              <Icon className="w-4 h-4 shrink-0" />
-              <span>{item.label}</span>
+              <LayoutGrid className="w-4 h-4 shrink-0" />
+              <span>Input Opname</span>
             </button>
-          );
-        })}
+
+            <button
+              type="button"
+              onClick={() => {
+                setOpnameSubView('live_results');
+                setMobileMenuOpen(false);
+              }}
+              className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                opnameSubView === 'live_results'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <span className="inline-flex items-center gap-3">
+                <Radio className="w-4 h-4 shrink-0 text-emerald-500" />
+                <span>Hasil Sementara</span>
+              </span>
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 text-[10px] font-bold">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                LIVE
+              </span>
+            </button>
+
+            <div className="pt-3 mt-3 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={handleExitOpnameFocus}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 hover:text-slate-900 rounded-lg transition-colors cursor-pointer"
+              >
+                Keluar Mode Opname
+              </button>
+              <p className="mt-2 px-1 text-[11px] text-slate-500 leading-relaxed">
+                Menu lain disembunyikan selama opname berlangsung. Lokasi lain hanya dapat dilihat
+                (View Only).
+              </p>
+            </div>
+          </>
+        ) : (
+          visibleNavItems.map((item) => {
+            const Icon = item.icon;
+            const active = effectiveActiveTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(item.id);
+                  setMobileMenuOpen(false);
+                }}
+                className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })
+        )}
       </nav>
 
       <div className="p-4 border-t border-slate-200 space-y-3 shrink-0">
@@ -561,19 +718,53 @@ export default function App() {
             <div className="flex items-center gap-2 text-sm min-w-0">
               <span className="text-slate-400 hidden sm:inline">StokLintas</span>
               <span className="text-slate-300 hidden sm:inline">/</span>
-              <h1 className="font-semibold text-slate-900 truncate">{currentTabMeta.label}</h1>
+              <h1 className="font-semibold text-slate-900 truncate">
+                {isOpnameFocusActive && activeOpnameFocus
+                  ? opnameSubView === 'live_results'
+                    ? `Hasil Sementara (Live)`
+                    : `Input Opname · ${activeOpnameFocus.locationCode}`
+                  : currentTabMeta.label}
+              </h1>
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={() => setItemModal({ mode: 'create' })}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-4 h-4" />
-              Input Barang Baru
-            </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            {isOpnameFocusActive && activeOpnameFocus ? (
+              <>
+                <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-700">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                  Opname Aktif · {activeOpnameFocus.locationCode}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setOpnameSubView(opnameSubView === 'live_results' ? 'grid' : 'live_results')
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {opnameSubView === 'live_results' ? (
+                    <>
+                      <LayoutGrid className="w-3.5 h-3.5 text-blue-600" />
+                      Input Opname
+                    </>
+                  ) : (
+                    <>
+                      <Radio className="w-3.5 h-3.5 text-emerald-600" />
+                      Hasil Sementara (Live)
+                    </>
+                  )}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setItemModal({ mode: 'create' })}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+                Input Barang Baru
+              </button>
+            )}
           </div>
         </header>
 
@@ -600,6 +791,7 @@ export default function App() {
               locations={displaySnapshot.locations}
               ledgerByKey={ledgerByKey}
               opnameSessions={displaySnapshot.opnameSessions || []}
+              opnameLiveEntries={displaySnapshot.opnameLiveEntries || []}
               profile={profile}
               loading={dataLoading}
               seeding={seeding}
@@ -631,11 +823,19 @@ export default function App() {
               ledgerByKey={ledgerByKey}
               opnameSessions={displaySnapshot.opnameSessions || []}
               opnameLogs={displaySnapshot.opnameLogs || []}
+              opnameLiveEntries={displaySnapshot.opnameLiveEntries || []}
               profile={profile}
               initialLocationId={opnamePreset.locationId}
               initialDate={opnamePreset.checkDate}
+              activeOpnameFocus={activeOpnameFocus}
+              controlledSubView={opnameSubView}
+              onChangeSubView={setOpnameSubView}
+              onStartOpnameFocus={handleStartOpnameFocus}
+              onExitOpnameFocus={handleExitOpnameFocus}
               onOpnameSaved={(msg) => void handleMutationDone(msg)}
-              onBackToInventory={() => setActiveTab('inventory')}
+              onBackToInventory={
+                isOpnameFocusActive ? undefined : () => setActiveTab('inventory')
+              }
             />
           )}
 

@@ -24,12 +24,14 @@ import {
   computeSaldoAkhir,
   type InventoryItem,
   type LocationDoc,
+  type OpnameLiveEntry,
   type OpnameSession,
   type StockLedger,
   type UserProfile,
 } from '../types';
 import { mutateOrQueue } from '../lib/apiClient';
 import { exportStockCheckReport } from '../lib/excelUtils';
+import { buildPriorOpnameCarryForwardMap, resolveOpeningStock } from '../lib/opnameCarryForward';
 import { ItemPhoto } from './ItemPhoto';
 import {
   DateRangePicker,
@@ -43,6 +45,7 @@ interface InventoryViewProps {
   locations: LocationDoc[];
   ledgerByKey: Map<string, StockLedger>;
   opnameSessions: OpnameSession[];
+  opnameLiveEntries?: OpnameLiveEntry[];
   profile: UserProfile;
   loading: boolean;
   seeding: boolean;
@@ -78,6 +81,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   locations,
   ledgerByKey,
   opnameSessions,
+  opnameLiveEntries = [],
   profile,
   loading,
   seeding,
@@ -182,6 +186,17 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     return map;
   }, [rangeSessions]);
 
+  const priorCarryForwardMap = useMemo(
+    () =>
+      buildPriorOpnameCarryForwardMap({
+        opnameSessions,
+        opnameLiveEntries,
+        locationId: effectiveLocationId,
+        beforeDate: rangeStart,
+      }),
+    [opnameSessions, opnameLiveEntries, effectiveLocationId, rangeStart]
+  );
+
   // Compute display rows for the chosen Location & Date
   const allMasterRows = useMemo(() => {
     return items.map((item) => {
@@ -190,9 +205,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         : undefined;
       const liveStock = ledger ? ledger.fisik : 0;
       const saved = sessionEntryByCode.get(item.kodeStok);
-      const existsInLocation = Boolean(ledger || saved);
+      const hasPriorOpname = priorCarryForwardMap.has(item.kodeStok);
+      const existsInLocation = Boolean(ledger || saved || hasPriorOpname);
 
-      const fisikAwal = saved ? saved.fisikAwal : liveStock;
+      const fisikAwal = resolveOpeningStock({
+        kodeStok: item.kodeStok,
+        savedFisikAwal: saved?.fisikAwal,
+        priorCarryForwardMap,
+        ledger,
+      });
       const fisikSesudah = saved ? saved.fisikSesudah : null;
 
       return {
@@ -203,7 +224,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         existsInLocation,
       };
     });
-  }, [items, effectiveLocationId, ledgerByKey, sessionEntryByCode]);
+  }, [items, effectiveLocationId, ledgerByKey, sessionEntryByCode, priorCarryForwardMap]);
 
   const locationOnlyRows = useMemo(
     () => allMasterRows.filter((r) => r.existsInLocation),
@@ -253,7 +274,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     }
     setDrafts(nextDrafts);
     setSessionNotes(activeSession?.notes || '');
-    setApplyToLiveStock(opnameTargetDate >= getTodayIso());
+    const hasLaterSession = locationSessions.some((s) => s.checkDate > opnameTargetDate);
+    setApplyToLiveStock(!hasLaterSession);
     setOpnameError(null);
     setViewMode('table');
     setOpnameMode(true);

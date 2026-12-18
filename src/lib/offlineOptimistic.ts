@@ -8,6 +8,7 @@ import {
   type LocationDoc,
   type MutationType,
   type OpnameEntry,
+  type OpnameLiveEntry,
   type OpnameLogAction,
   type OpnameLogEntry,
   type OpnameSession,
@@ -81,6 +82,7 @@ export function applyPendingOpsToSnapshot(
       entries: s.entries.map((e) => ({ ...e })),
     })),
     opnameLogs: (base.opnameLogs || []).map((l) => ({ ...l })),
+    opnameLiveEntries: (base.opnameLiveEntries || []).map((e) => ({ ...e })),
     transfers: (base.transfers || []).map((t) => ({ ...t })),
     mutations: (base.mutations || []).map((m) => ({ ...m })),
     users: (base.users || []).map((u) => ({ ...u })),
@@ -446,6 +448,27 @@ export function applyPendingOpsToSnapshot(
       } else {
         next.opnameSessions.unshift(sessionRecord);
       }
+
+      // Cascade closing count (fisikSesudah) into the immediately next saved session's fisikAwal
+      const futureSessions = next.opnameSessions
+        .filter((s) => s.locationId === locationId && s.checkDate > checkDate)
+        .sort((a, b) => a.checkDate.localeCompare(b.checkDate));
+      if (futureSessions.length > 0) {
+        const pendingCascade = new Map<string, number>();
+        for (const [k, v] of mergedMap.entries()) {
+          pendingCascade.set(k, v.fisikSesudah);
+        }
+        for (const fut of futureSessions) {
+          if (pendingCascade.size === 0) break;
+          fut.entries = fut.entries.map((ent) => {
+            const newAwal = pendingCascade.get(ent.kodeStok);
+            if (newAwal === undefined) return ent;
+            pendingCascade.delete(ent.kodeStok);
+            return { ...ent, fisikAwal: newAwal };
+          });
+        }
+      }
+
       next.opnameSessions.sort((a, b) => b.checkDate.localeCompare(a.checkDate));
       continue;
     }
@@ -482,6 +505,45 @@ export function applyPendingOpsToSnapshot(
         pendingSync: true,
       };
       next.opnameLogs!.unshift(entry);
+      continue;
+    }
+
+    // 6b. Collaborative Live Opname Entries (/api/opname/live-entry)
+    if (op.method === 'POST' && cleanPath === '/api/opname/live-entry') {
+      const locationId = String(body.locationId ?? '').trim();
+      const checkDate = String(body.checkDate ?? '').trim();
+      const kodeStok = sanitizeKodeStok(String(body.kodeStok ?? ''));
+      if (!locationId || !kodeStok) continue;
+      const item = next.items.find((i) => i.kodeStok === kodeStok);
+      const entryId =
+        String(body.entryId ?? '')
+          .trim()
+          .replace(/[^a-zA-Z0-9_-]/g, '') || `pending-live-${op.id}`;
+      if (!next.opnameLiveEntries!.some((e) => e.id === entryId)) {
+        const liveEntry: OpnameLiveEntry = {
+          id: entryId,
+          locationId,
+          checkDate,
+          kodeStok,
+          itemName: item?.name || String(body.itemName ?? kodeStok),
+          section: String(body.section ?? '').trim().slice(0, 60),
+          delta: Math.round(Number(body.delta ?? 0)) || 0,
+          notes: String(body.notes ?? '').trim().slice(0, 200),
+          actorId,
+          actorName,
+          createdAt: ts,
+          pendingSync: true,
+        };
+        next.opnameLiveEntries!.unshift(liveEntry);
+      }
+      continue;
+    }
+
+    const delLiveMatch =
+      op.method === 'DELETE' ? /^\/api\/opname\/live-entry\/([^/]+)$/.exec(cleanPath) : null;
+    if (delLiveMatch) {
+      const targetId = decodeURIComponent(delLiveMatch[1]).trim();
+      next.opnameLiveEntries = (next.opnameLiveEntries || []).filter((e) => e.id !== targetId);
       continue;
     }
 

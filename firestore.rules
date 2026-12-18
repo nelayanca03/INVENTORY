@@ -406,6 +406,28 @@ service cloud.firestore {
         && isNonNegNumber(data.syncDelaySeconds, 100000000);
     }
 
+    function isValidOpnameLiveEntry(data) {
+      return data.keys().hasAll([
+          'locationId', 'checkDate', 'kodeStok', 'itemName',
+          'section', 'delta', 'notes', 'orgId', 'actorId', 'actorName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'locationId', 'checkDate', 'kodeStok', 'itemName',
+          'section', 'delta', 'notes', 'orgId', 'actorId', 'actorName', 'createdAt'
+        ])
+        && isValidId(data.locationId)
+        && data.checkDate is string && data.checkDate.size() == 10 && data.checkDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.kodeStok is string && data.kodeStok.size() >= 2 && data.kodeStok.size() <= 40 && data.kodeStok.matches('^[A-Z0-9\\-_.]+$')
+        && data.itemName is string && data.itemName.size() >= 2 && data.itemName.size() <= 140
+        && data.section is string && data.section.size() <= 60
+        && (data.delta is int || data.delta is float) && data.delta >= -10000000 && data.delta <= 10000000
+        && data.notes is string && data.notes.size() <= 200
+        && data.orgId is string && data.orgId == 'stoklintas-main'
+        && isValidId(data.actorId) && data.actorId == request.auth.uid
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
+        && data.createdAt is timestamp;
+    }
+
     function isValidItemPhotoDoc(data) {
       return data.keys().hasAll(['kodeStok', 'dataUrl', 'orgId', 'uploadedBy', 'createdAt'])
         && data.keys().hasOnly(['kodeStok', 'dataUrl', 'orgId', 'uploadedBy', 'createdAt'])
@@ -763,6 +785,38 @@ service cloud.firestore {
 
       allow update: if false;
       allow delete: if isVerifiedUser() && isValidId(logId) && isCentralAdmin();
+    }
+
+    // =========================================================================
+    // Collection: opname_live_entries (Real-Time Collaborative Opname Entries)
+    // =========================================================================
+
+    match /opname_live_entries/{entryId} {
+      allow get: if isVerifiedUser()
+        && isValidId(entryId)
+        && (resource == null || existing().orgId == 'stoklintas-main')
+        && isActiveOrgMember();
+      allow list: if isVerifiedUser()
+        && existing().orgId == 'stoklintas-main'
+        && isActiveOrgMember();
+
+      allow create: if isVerifiedUser()
+        && isValidId(entryId)
+        && isValidOpnameLiveEntry(incoming())
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/locations/$(incoming().locationId))
+        && canManageBranch(incoming().locationId);
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser()
+        && isValidId(entryId)
+        && existing().orgId == 'stoklintas-main'
+        && (
+          isCentralAdmin() ||
+          (isActiveOrgMember() && existing().actorId == request.auth.uid) ||
+          (isBranchAdmin() && canManageBranch(existing().locationId))
+        );
     }
 
     // =========================================================================

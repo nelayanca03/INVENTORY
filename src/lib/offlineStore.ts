@@ -2,7 +2,7 @@ import type { AppSnapshot } from '../types';
 
 export interface OfflineQueuedOp {
   id: string;
-  method: 'POST' | 'PATCH';
+  method: 'POST' | 'PATCH' | 'DELETE';
   endpoint: string;
   body: Record<string, unknown>;
   createdAt: string;

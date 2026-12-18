@@ -731,6 +731,77 @@
         "syncDelaySeconds"
       ]
     },
+    "OpnameLiveEntry": {
+      "title": "OpnameLiveEntry",
+      "description": "Real-time collaborative stock opname input step synced live across all active org members per section and contributor.",
+      "type": "object",
+      "properties": {
+        "locationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "checkDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "kodeStok": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "pattern": "^[A-Z0-9\\-_.]+$"
+        },
+        "itemName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "section": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "delta": { "type": "number" },
+        "notes": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "orgId": {
+          "type": "string",
+          "enum": ["stoklintas-main"]
+        },
+        "actorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "locationId",
+        "checkDate",
+        "kodeStok",
+        "itemName",
+        "section",
+        "delta",
+        "notes",
+        "orgId",
+        "actorId",
+        "actorName",
+        "createdAt"
+      ]
+    },
     "ItemPhotoDoc": {
       "title": "ItemPhotoDoc",
       "description": "Shared compressed item photo document fetched on demand and cached in IndexedDB.",
@@ -835,6 +906,10 @@
     "/opname_logs/{logId}": {
       "schema": { "$ref": "#/entities/OpnameLog" },
       "description": "Step-by-step stock opname audit logs (Central Admin readable)."
+    },
+    "/opname_live_entries/{entryId}": {
+      "schema": { "$ref": "#/entities/OpnameLiveEntry" },
+      "description": "Real-time collaborative stock opname entries per section and contributor."
     },
     "/item_photos/{photoId}": {
       "schema": { "$ref": "#/entities/ItemPhotoDoc" },

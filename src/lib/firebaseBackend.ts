@@ -33,6 +33,7 @@ import {
   type LocationDoc,
   type MutationType,
   type OpnameEntry,
+  type OpnameLiveEntry,
   type OpnameLogEntry,
   type OpnameSession,
   type StockLedger,
@@ -42,6 +43,7 @@ import {
   type UserRole,
 } from '../types';
 import { getDefaultCatalogPhotoUrl } from './catalogPhotos';
+import { buildPriorOpnameCarryForwardMap } from './opnameCarryForward';
 import {
   BOOTSTRAP_ADMIN_EMAIL,
   ORG_ID,
@@ -383,6 +385,22 @@ function mapOpnameLogDoc(id: string, data: DocumentData): OpnameLogEntry {
   };
 }
 
+function mapOpnameLiveEntryDoc(id: string, data: DocumentData): OpnameLiveEntry {
+  return {
+    id,
+    locationId: String(data.locationId ?? ''),
+    checkDate: String(data.checkDate ?? ''),
+    kodeStok: String(data.kodeStok ?? ''),
+    itemName: String(data.itemName ?? ''),
+    section: String(data.section ?? ''),
+    delta: Math.round(Number(data.delta ?? 0)),
+    notes: String(data.notes ?? ''),
+    actorId: String(data.actorId ?? ''),
+    actorName: String(data.actorName ?? ''),
+    createdAt: toIsoString(data.createdAt),
+  };
+}
+
 // =============================================================================
 // Auth & User Profile Bootstrapping
 // =============================================================================
@@ -619,40 +637,53 @@ export async function fetchFirebaseSnapshot(profile: UserProfile): Promise<AppSn
   }
   const isAdmin = profile.role === 'central_admin';
 
-  const [settingsSnap, locSnap, itemSnap, stockSnap, opnameSnap, trfSnap, mutSnap, usersSnap, ologSnap] =
-    await Promise.all([
-      getDoc(doc(db, 'settings', 'main')).catch((err) =>
-        handleFirestoreError(err, OperationType.GET, 'settings/main')
-      ),
-      getDocs(query(collection(db, 'locations'), where('orgId', '==', ORG_ID), limit(100))).catch((err) =>
-        handleFirestoreError(err, OperationType.LIST, 'locations')
-      ),
-      getDocs(query(collection(db, 'items'), where('orgId', '==', ORG_ID), limit(2000))).catch((err) =>
-        handleFirestoreError(err, OperationType.LIST, 'items')
-      ),
-      getDocs(query(collection(db, 'stock_levels'), where('orgId', '==', ORG_ID), limit(5000))).catch((err) =>
-        handleFirestoreError(err, OperationType.LIST, 'stock_levels')
-      ),
-      getDocs(query(collection(db, 'opname_sessions'), where('orgId', '==', ORG_ID), limit(365))).catch((err) =>
-        handleFirestoreError(err, OperationType.LIST, 'opname_sessions')
-      ),
-      getDocs(query(collection(db, 'transfers'), where('orgId', '==', ORG_ID), limit(500))).catch((err) =>
-        handleFirestoreError(err, OperationType.LIST, 'transfers')
-      ),
-      getDocs(query(collection(db, 'mutations'), where('orgId', '==', ORG_ID), limit(600))).catch((err) =>
-        handleFirestoreError(err, OperationType.LIST, 'mutations')
-      ),
-      isAdmin
-        ? getDocs(query(collection(db, 'users'), where('orgId', '==', ORG_ID), limit(200))).catch((err) =>
-            handleFirestoreError(err, OperationType.LIST, 'users')
-          )
-        : Promise.resolve(null),
-      isAdmin
-        ? getDocs(query(collection(db, 'opname_logs'), where('orgId', '==', ORG_ID), limit(600))).catch((err) =>
-            handleFirestoreError(err, OperationType.LIST, 'opname_logs')
-          )
-        : Promise.resolve(null),
-    ]);
+  const [
+    settingsSnap,
+    locSnap,
+    itemSnap,
+    stockSnap,
+    opnameSnap,
+    liveEntriesSnap,
+    trfSnap,
+    mutSnap,
+    usersSnap,
+    ologSnap,
+  ] = await Promise.all([
+    getDoc(doc(db, 'settings', 'main')).catch((err) =>
+      handleFirestoreError(err, OperationType.GET, 'settings/main')
+    ),
+    getDocs(query(collection(db, 'locations'), where('orgId', '==', ORG_ID), limit(100))).catch((err) =>
+      handleFirestoreError(err, OperationType.LIST, 'locations')
+    ),
+    getDocs(query(collection(db, 'items'), where('orgId', '==', ORG_ID), limit(2000))).catch((err) =>
+      handleFirestoreError(err, OperationType.LIST, 'items')
+    ),
+    getDocs(query(collection(db, 'stock_levels'), where('orgId', '==', ORG_ID), limit(5000))).catch((err) =>
+      handleFirestoreError(err, OperationType.LIST, 'stock_levels')
+    ),
+    getDocs(query(collection(db, 'opname_sessions'), where('orgId', '==', ORG_ID), limit(365))).catch((err) =>
+      handleFirestoreError(err, OperationType.LIST, 'opname_sessions')
+    ),
+    getDocs(query(collection(db, 'opname_live_entries'), where('orgId', '==', ORG_ID), limit(1500))).catch(
+      (err) => handleFirestoreError(err, OperationType.LIST, 'opname_live_entries')
+    ),
+    getDocs(query(collection(db, 'transfers'), where('orgId', '==', ORG_ID), limit(500))).catch((err) =>
+      handleFirestoreError(err, OperationType.LIST, 'transfers')
+    ),
+    getDocs(query(collection(db, 'mutations'), where('orgId', '==', ORG_ID), limit(600))).catch((err) =>
+      handleFirestoreError(err, OperationType.LIST, 'mutations')
+    ),
+    isAdmin
+      ? getDocs(query(collection(db, 'users'), where('orgId', '==', ORG_ID), limit(200))).catch((err) =>
+          handleFirestoreError(err, OperationType.LIST, 'users')
+        )
+      : Promise.resolve(null),
+    isAdmin
+      ? getDocs(query(collection(db, 'opname_logs'), where('orgId', '==', ORG_ID), limit(600))).catch((err) =>
+          handleFirestoreError(err, OperationType.LIST, 'opname_logs')
+        )
+      : Promise.resolve(null),
+  ]);
 
   const settingsData = settingsSnap.exists() ? settingsSnap.data() : {};
   const locations = locSnap.docs
@@ -665,6 +696,9 @@ export async function fetchFirebaseSnapshot(profile: UserProfile): Promise<AppSn
   const opnameSessions = opnameSnap.docs
     .map((d) => mapOpnameSessionDoc(d.id, d.data()))
     .sort((a, b) => b.checkDate.localeCompare(a.checkDate));
+  const opnameLiveEntries = liveEntriesSnap.docs
+    .map((d) => mapOpnameLiveEntryDoc(d.id, d.data()))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const transfers = trfSnap.docs
     .map((d) => mapTransferDoc(d.id, d.data()))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -709,6 +743,7 @@ export async function fetchFirebaseSnapshot(profile: UserProfile): Promise<AppSn
     stockLevels,
     opnameSessions,
     opnameLogs,
+    opnameLiveEntries,
     transfers,
     mutations,
     users,
@@ -746,6 +781,7 @@ export function subscribeFirebaseLiveSnapshot(
     stockLevels: [],
     opnameSessions: [],
     opnameLogs: [],
+    opnameLiveEntries: [],
     transfers: [],
     mutations: [],
     users: [],
@@ -872,6 +908,21 @@ export function subscribeFirebaseLiveSnapshot(
         scheduleEmit();
       },
       handleErr(OperationType.LIST, 'opname_sessions')
+    )
+  );
+
+  // 6b. Live Collaborative Opname Entries (real-time across all org members)
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'opname_live_entries'), where('orgId', '==', ORG_ID), limit(1500)),
+      (snap) => {
+        if (!active) return;
+        state.opnameLiveEntries = snap.docs
+          .map((d) => mapOpnameLiveEntryDoc(d.id, d.data()))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        scheduleEmit();
+      },
+      handleErr(OperationType.LIST, 'opname_live_entries')
     )
   );
 
@@ -1045,7 +1096,7 @@ async function verifyMasterDeleteConfirmation(
 
 export async function handleFirebaseMutation(
   endpoint: string,
-  method: 'POST' | 'PATCH',
+  method: 'POST' | 'PATCH' | 'DELETE',
   body: Record<string, unknown>,
   profile: UserProfile
 ): Promise<Record<string, unknown>> {
@@ -2247,17 +2298,28 @@ export async function handleFirebaseMutation(
     }
 
     const sessionId = `${locationId}__${checkDate}`;
-    const [locSnap, existingSessionSnap, itemsSnap, stockSnap] = await Promise.all([
+    const [locSnap, existingSessionSnap, itemsSnap, stockSnap, allSessionsSnap] = await Promise.all([
       getDoc(doc(db, 'locations', locationId)),
       getDoc(doc(db, 'opname_sessions', sessionId)),
       getDocs(query(collection(db, 'items'), where('orgId', '==', ORG_ID), limit(2000))),
       getDocs(query(collection(db, 'stock_levels'), where('orgId', '==', ORG_ID), limit(5000))),
+      getDocs(query(collection(db, 'opname_sessions'), where('orgId', '==', ORG_ID), limit(300))),
     ]);
 
     if (!locSnap.exists() || locSnap.data().active === false) {
       throw new Error('Lokasi pengecekan tidak valid atau nonaktif.');
     }
     const loc = mapLocationDoc(locationId, locSnap.data());
+
+    const locationSessions = allSessionsSnap.docs
+      .map((d) => mapOpnameSessionDoc(d.id, d.data()))
+      .filter((s) => s.locationId === locationId);
+
+    const priorCarryForward = buildPriorOpnameCarryForwardMap({
+      opnameSessions: locationSessions,
+      locationId,
+      beforeDate: checkDate,
+    });
 
     const itemsByCode = new Map<string, InventoryItem>();
     for (const d of itemsSnap.docs) {
@@ -2295,10 +2357,13 @@ export async function handleFirebaseMutation(
         throw new Error(`Nilai fisik sesudah untuk ${kodeStok} tidak valid (harus bilangan bulat >= 0).`);
       }
       const existingLedger = stockByCode.get(kodeStok)?.ledger;
+      const carriedAwal = priorCarryForward.get(kodeStok)?.qty;
       const parsedAwal =
         r?.fisikAwal !== undefined && r?.fisikAwal !== null && r?.fisikAwal !== ''
           ? parseStrictNonNegativeInt(r.fisikAwal)
-          : existingLedger?.fisik ?? 0;
+          : carriedAwal !== undefined
+            ? carriedAwal
+            : existingLedger?.fisik ?? 0;
       if (parsedAwal === null) {
         throw new Error(`Nilai fisik awal untuk ${kodeStok} tidak valid.`);
       }
@@ -2459,6 +2524,44 @@ export async function handleFirebaseMutation(
       );
     }
 
+    // Cascade updated closing counts (fisikSesudah) into the immediately following saved opname
+    // session's opening stock (fisikAwal) per item if a future-date session already exists
+    const futureSessions = locationSessions
+      .filter((s) => s.checkDate > checkDate)
+      .sort((a, b) => a.checkDate.localeCompare(b.checkDate));
+
+    if (futureSessions.length > 0) {
+      const pendingCascade = new Map<string, number>();
+      for (const [kodeStok, entry] of dedupEntries.entries()) {
+        pendingCascade.set(kodeStok, entry.fisikSesudah);
+      }
+
+      for (const fut of futureSessions) {
+        if (pendingCascade.size === 0) break;
+        let changed = false;
+        const updatedEntries = fut.entries.map((ent) => {
+          const newAwal = pendingCascade.get(ent.kodeStok);
+          if (newAwal === undefined) return ent;
+          // Stop cascading this item beyond the first subsequent session that recorded a count
+          pendingCascade.delete(ent.kodeStok);
+          if (ent.fisikAwal === newAwal) return ent;
+          changed = true;
+          return { ...ent, fisikAwal: newAwal };
+        });
+
+        if (changed) {
+          sessionFinalOps.push((b) =>
+            b.update(doc(db, 'opname_sessions', fut.id), {
+              entries: updatedEntries.slice(0, 500),
+              updatedBy: uid,
+              updatedByName: profile.displayName,
+              updatedAt: serverTimestamp(),
+            })
+          );
+        }
+      }
+    }
+
     if (dedupId) {
       sessionFinalOps.push((b) =>
         b.set(doc(db, 'processed_ops', dedupId), {
@@ -2547,6 +2650,81 @@ export async function handleFirebaseMutation(
       handleFirestoreError(err, OperationType.CREATE, `opname_logs/${logId}`);
     }
     return { logId };
+  }
+
+  // --- 14b. Real-Time Collaborative Opname Live Entry (Create & Undo Delete) ---
+  if (method === 'POST' && cleanPath === '/api/opname/live-entry') {
+    const locationId = String(body.locationId ?? '').trim();
+    const checkDate = String(body.checkDate ?? '').trim();
+    const kodeStok = sanitizeKodeStok(String(body.kodeStok ?? ''));
+    const rawDelta = Math.round(Number(body.delta ?? 0));
+    const section = String(body.section ?? '').trim().slice(0, 60);
+    const notes = String(body.notes ?? '').trim().slice(0, 200);
+    const requestedEntryId = String(body.entryId ?? '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 120);
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(checkDate)) throw new Error('Format tanggal tidak valid.');
+    if (!canUserAccessLocation(profile, locationId)) {
+      throw new Error('Lokasi ini hanya dapat dilihat (View Only). Anda tidak memiliki izin input.');
+    }
+
+    const itemDocId = encodeKodeStokDocId(kodeStok);
+    const [locSnap, itemSnap] = await Promise.all([
+      getDoc(doc(db, 'locations', locationId)),
+      getDoc(doc(db, 'items', itemDocId)),
+    ]);
+    if (!locSnap.exists() || locSnap.data().active === false) {
+      throw new Error('Lokasi tidak valid.');
+    }
+    const itemName = itemSnap.exists()
+      ? String(itemSnap.data().name ?? kodeStok).slice(0, 140)
+      : String(body.itemName ?? kodeStok).trim().slice(0, 140) || kodeStok;
+
+    const entryId = requestedEntryId || makeId('olive');
+    const boundedDelta = Math.max(
+      -10_000_000,
+      Math.min(10_000_000, Number.isFinite(rawDelta) ? rawDelta : 0)
+    );
+
+    try {
+      await setDoc(doc(db, 'opname_live_entries', entryId), {
+        locationId,
+        checkDate,
+        kodeStok,
+        itemName: itemName.length >= 2 ? itemName : `${kodeStok} Item`,
+        section,
+        delta: boundedDelta,
+        notes,
+        orgId: ORG_ID,
+        actorId: uid,
+        actorName: profile.displayName || 'Petugas',
+        createdAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `opname_live_entries/${entryId}`);
+    }
+    return { entryId };
+  }
+
+  const deleteLiveEntryMatch =
+    method === 'DELETE' ? /^\/api\/opname\/live-entry\/([^/]+)$/.exec(cleanPath) : null;
+  if (deleteLiveEntryMatch) {
+    const entryId = decodeURIComponent(deleteLiveEntryMatch[1])
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 120);
+    if (!entryId) return { deleted: false };
+    try {
+      await deleteDoc(doc(db, 'opname_live_entries', entryId));
+    } catch (err) {
+      // Deleting an already-deleted entry is an idempotent no-op
+      if (isFirestorePermissionError(err)) {
+        handleFirestoreError(err, OperationType.DELETE, `opname_live_entries/${entryId}`);
+      }
+    }
+    return { deleted: true, entryId };
   }
 
   // --- 15. Direct Atomic Inter-Location Transfer ---

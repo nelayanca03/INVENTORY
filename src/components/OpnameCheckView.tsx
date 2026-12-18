@@ -11,6 +11,7 @@ import {
   ClipboardCheck,
   Clock,
   CloudOff,
+  Eye,
   Filter,
   History,
   Layers,
@@ -19,8 +20,10 @@ import {
   MapPin,
   Minus,
   Plus,
+  Radio,
   Save,
   Search,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -30,6 +33,7 @@ import {
   sanitizeLocationSections,
   type InventoryItem,
   type LocationDoc,
+  type OpnameLiveEntry,
   type OpnameLogAction,
   type OpnameLogEntry,
   type OpnameSession,
@@ -37,8 +41,19 @@ import {
   type UserProfile,
 } from '../types';
 import { formatErrorMessage, mutateOrQueue } from '../lib/apiClient';
+import { buildPriorOpnameCarryForwardMap, resolveOpeningStock } from '../lib/opnameCarryForward';
 import { ItemPhoto } from './ItemPhoto';
 import { DateRangePicker, getTodayIso, type DateRangeValue } from './DateRangePicker';
+import { OpnameLiveResultsPanel } from './OpnameLiveResultsPanel';
+
+export type OpnameSubView = 'grid' | 'live_results' | 'logs';
+
+export interface ActiveOpnameFocus {
+  locationId: string;
+  locationCode: string;
+  locationName: string;
+  checkDate: string;
+}
 
 interface OpnameCheckViewProps {
   items: InventoryItem[];
@@ -46,15 +61,22 @@ interface OpnameCheckViewProps {
   ledgerByKey: Map<string, StockLedger>;
   opnameSessions: OpnameSession[];
   opnameLogs: OpnameLogEntry[];
+  opnameLiveEntries?: OpnameLiveEntry[];
   profile: UserProfile;
   initialLocationId?: string;
   initialDate?: string;
+  activeOpnameFocus?: ActiveOpnameFocus | null;
+  controlledSubView?: OpnameSubView;
+  onChangeSubView?: (view: OpnameSubView) => void;
+  onStartOpnameFocus?: (focus: ActiveOpnameFocus) => void;
+  onExitOpnameFocus?: () => void;
   onOpnameSaved: (message: string) => void;
   onBackToInventory?: () => void;
 }
 
 interface TallyStep {
   id: string;
+  liveEntryId?: string;
   delta: number; // positive (+) or negative (-)
   spot: string;
   ts: number;
@@ -128,6 +150,10 @@ function summarizeSectionTotals(
 
 function makeStepId(): string {
   return `st_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function makeLiveEntryId(): string {
+  return `olive_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function draftStorageKey(locationId: string, checkDate: string): string {
@@ -206,9 +232,15 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   ledgerByKey,
   opnameSessions,
   opnameLogs,
+  opnameLiveEntries = [],
   profile,
   initialLocationId,
   initialDate,
+  activeOpnameFocus = null,
+  controlledSubView,
+  onChangeSubView,
+  onStartOpnameFocus,
+  onExitOpnameFocus,
   onOpnameSaved,
   onBackToInventory,
 }) => {
@@ -226,40 +258,99 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     [activeLocations, profile]
   );
 
-  // Admin can toggle between Opname Workspace and Admin Opname Log
-  const [subView, setSubView] = useState<'grid' | 'logs'>('grid');
+  // Sub-view: 'grid' (Input Opname), 'live_results' (Hasil Sementara Live), 'logs' (Admin Log when not in focus mode)
+  const [internalSubView, setInternalSubView] = useState<OpnameSubView>('grid');
+  const rawSubView = controlledSubView ?? internalSubView;
+  const subView: OpnameSubView =
+    activeOpnameFocus && rawSubView === 'logs' ? 'grid' : rawSubView;
+  const setSubView = (next: OpnameSubView) => {
+    setInternalSubView(next);
+    onChangeSubView?.(next);
+  };
 
   // Step 1: User MUST choose a location first before adding/subtracting stock
   const [selectedLocationId, setSelectedLocationId] = useState<string>(() => {
+    if (
+      activeOpnameFocus?.locationId &&
+      allowedLocations.some((l) => l.id === activeOpnameFocus.locationId)
+    ) {
+      return activeOpnameFocus.locationId;
+    }
     if (initialLocationId && allowedLocations.some((l) => l.id === initialLocationId)) {
       return initialLocationId;
     }
     return '';
   });
 
+  // Separate location state for the Live Temporary Results viewer so users can inspect
+  // other locations in View-Only mode without losing their locked input location
+  const [liveViewLocationId, setLiveViewLocationId] = useState<string>(() => {
+    return (
+      activeOpnameFocus?.locationId ||
+      initialLocationId ||
+      allowedLocations[0]?.id ||
+      activeLocations[0]?.id ||
+      ''
+    );
+  });
+
   const [checkDate, setCheckDate] = useState<string>(() =>
-    initialDate && /^\d{4}-\d{2}-\d{2}$/.test(initialDate) ? initialDate : getTodayIso()
+    activeOpnameFocus?.checkDate && /^\d{4}-\d{2}-\d{2}$/.test(activeOpnameFocus.checkDate)
+      ? activeOpnameFocus.checkDate
+      : initialDate && /^\d{4}-\d{2}-\d{2}$/.test(initialDate)
+        ? initialDate
+        : getTodayIso()
   );
 
   useEffect(() => {
-    if (initialLocationId && allowedLocations.some((l) => l.id === initialLocationId)) {
+    if (activeOpnameFocus?.locationId) {
+      if (allowedLocations.some((l) => l.id === activeOpnameFocus.locationId)) {
+        setSelectedLocationId(activeOpnameFocus.locationId);
+      }
+      if (activeOpnameFocus.checkDate && /^\d{4}-\d{2}-\d{2}$/.test(activeOpnameFocus.checkDate)) {
+        setCheckDate(activeOpnameFocus.checkDate);
+      }
+    }
+  }, [activeOpnameFocus, allowedLocations]);
+
+  useEffect(() => {
+    if (
+      !activeOpnameFocus &&
+      initialLocationId &&
+      allowedLocations.some((l) => l.id === initialLocationId)
+    ) {
       setSelectedLocationId(initialLocationId);
+      setLiveViewLocationId(initialLocationId);
       setSubView('grid');
       setCompletedSummary(null);
+      const loc = allowedLocations.find((l) => l.id === initialLocationId);
+      if (loc && onStartOpnameFocus) {
+        onStartOpnameFocus({
+          locationId: loc.id,
+          locationCode: loc.code,
+          locationName: loc.name,
+          checkDate:
+            initialDate && /^\d{4}-\d{2}-\d{2}$/.test(initialDate) ? initialDate : checkDate,
+        });
+      }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialLocationId, allowedLocations]);
 
   useEffect(() => {
-    if (initialDate && /^\d{4}-\d{2}-\d{2}$/.test(initialDate)) {
+    if (!activeOpnameFocus && initialDate && /^\d{4}-\d{2}-\d{2}$/.test(initialDate)) {
       setCheckDate(initialDate);
     }
-  }, [initialDate]);
+  }, [initialDate, activeOpnameFocus]);
 
-  // Ensure selectedLocationId stays valid if locations change
+  // Ensure selectedLocationId stays valid if locations change (locked to activeOpnameFocus when active)
   const effectiveLocationId =
-    selectedLocationId && allowedLocations.some((l) => l.id === selectedLocationId)
-      ? selectedLocationId
-      : '';
+    activeOpnameFocus?.locationId &&
+    allowedLocations.some((l) => l.id === activeOpnameFocus.locationId)
+      ? activeOpnameFocus.locationId
+      : selectedLocationId && allowedLocations.some((l) => l.id === selectedLocationId)
+        ? selectedLocationId
+        : '';
 
   const selectedLocation = useMemo(
     () => allowedLocations.find((l) => l.id === effectiveLocationId) || null,
@@ -412,7 +503,12 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     setActiveEdit(null);
     setPendingSectionStep(null);
     setEditingLocSections(false);
-    setApplyToLiveStock(checkDate >= getTodayIso());
+    const hasLaterSession = effectiveLocationId
+      ? opnameSessions.some(
+          (s) => s.locationId === effectiveLocationId && s.checkDate > checkDate
+        )
+      : false;
+    setApplyToLiveStock(!hasLaterSession);
 
     if (!effectiveLocationId) {
       setTallies({});
@@ -470,11 +566,24 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     setCurrentPage(1);
   }, [scopeFilter, onlyUnchecked, onlyPrevStock, onlySelisih, searchQuery, effectiveLocationId]);
 
+  const priorCarryForwardMap = useMemo(
+    () =>
+      buildPriorOpnameCarryForwardMap({
+        opnameSessions,
+        opnameLiveEntries,
+        locationId: effectiveLocationId,
+        beforeDate: checkDate,
+      }),
+    [opnameSessions, opnameLiveEntries, effectiveLocationId, checkDate]
+  );
+
   const getFisikAwal = (kodeStok: string): number => {
-    const existing = tallies[kodeStok];
-    if (existing) return existing.fisikAwal;
     const saved = existingSavedSession?.entries.find((e) => e.kodeStok === kodeStok);
     if (saved) return saved.fisikAwal;
+    const carried = priorCarryForwardMap.get(kodeStok);
+    if (carried !== undefined) return carried.qty;
+    const existing = tallies[kodeStok];
+    if (existing) return existing.fisikAwal;
     const ledger = effectiveLocationId
       ? ledgerByKey.get(`${kodeStok}__${effectiveLocationId}`)
       : undefined;
@@ -556,6 +665,47 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     }
   };
 
+  // Real-time live entry sync helpers (fire-and-forget + offline queue compatible)
+  const pushLiveEntry = (params: {
+    entryId: string;
+    kodeStok: string;
+    section: string;
+    delta: number;
+    notes?: string;
+  }) => {
+    if (!effectiveLocationId) return;
+    const itemName = itemByCode.get(params.kodeStok)?.name || params.kodeStok;
+    void mutateOrQueue({
+      method: 'POST',
+      endpoint: '/api/opname/live-entry',
+      body: {
+        entryId: params.entryId,
+        locationId: effectiveLocationId,
+        checkDate,
+        kodeStok: params.kodeStok,
+        itemName,
+        section: params.section || 'Umum / Tanpa Bagian',
+        delta: params.delta,
+        notes: params.notes || '',
+      },
+      label: `Live Opname ${params.kodeStok}`,
+    }).catch(() => {
+      // Non-blocking: local tally & offline queue preserve counting
+    });
+  };
+
+  const deleteLiveEntry = (entryId?: string) => {
+    if (!entryId) return;
+    void mutateOrQueue({
+      method: 'DELETE',
+      endpoint: `/api/opname/live-entry/${encodeURIComponent(entryId)}`,
+      body: {},
+      label: 'Batalkan input live opname',
+    }).catch(() => {
+      // Non-blocking
+    });
+  };
+
   // Stage + or - adjustment on an item (locked to this item until saved)
   const applyStep = (
     kodeStok: string,
@@ -602,6 +752,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     // or records a 0 check step for an already-checked item without changing its total.
     if (cleanAmount === 0) {
       const before = currentTotal ?? 0;
+      const liveEntryId = makeLiveEntryId();
       ensureEditStarted(before);
       setTallies((prev) => {
         const cur = prev[kodeStok] || { fisikAwal: awal, steps: [] };
@@ -611,10 +762,18 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             fisikAwal: cur.fisikAwal,
             steps: [
               ...cur.steps,
-              { id: makeStepId(), delta: 0, spot, ts: Date.now() },
+              { id: makeStepId(), liveEntryId, delta: 0, spot, ts: Date.now() },
             ],
           },
         };
+      });
+
+      pushLiveEntry({
+        entryId: liveEntryId,
+        kodeStok,
+        section: spot,
+        delta: 0,
+        notes: 'Cek fisik: 0',
       });
 
       setLastActionBanner(null);
@@ -627,6 +786,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       const clampedAdd = Math.min(SCHEMA_LIMITS.maxQty - before, cleanAmount);
       if (clampedAdd <= 0) return false;
 
+      const liveEntryId = makeLiveEntryId();
       ensureEditStarted(before);
       setTallies((prev) => {
         const cur = prev[kodeStok] || { fisikAwal: awal, steps: [] };
@@ -636,10 +796,18 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             fisikAwal: cur.fisikAwal,
             steps: [
               ...cur.steps,
-              { id: makeStepId(), delta: clampedAdd, spot, ts: Date.now() },
+              { id: makeStepId(), liveEntryId, delta: clampedAdd, spot, ts: Date.now() },
             ],
           },
         };
+      });
+
+      pushLiveEntry({
+        entryId: liveEntryId,
+        kodeStok,
+        section: spot,
+        delta: clampedAdd,
+        notes: spot ? `+${clampedAdd} (${spot})` : `+${clampedAdd}`,
       });
 
       setLastActionBanner(null);
@@ -654,6 +822,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
         return false;
       }
       const effectiveSub = Math.min(currentTotal, cleanAmount);
+      const liveEntryId = makeLiveEntryId();
 
       ensureEditStarted(currentTotal);
       setTallies((prev) => {
@@ -665,10 +834,18 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             fisikAwal: cur.fisikAwal,
             steps: [
               ...cur.steps,
-              { id: makeStepId(), delta: -effectiveSub, spot, ts: Date.now() },
+              { id: makeStepId(), liveEntryId, delta: -effectiveSub, spot, ts: Date.now() },
             ],
           },
         };
+      });
+
+      pushLiveEntry({
+        entryId: liveEntryId,
+        kodeStok,
+        section: spot,
+        delta: -effectiveSub,
+        notes: spot ? `-${effectiveSub} (${spot})` : `-${effectiveSub}`,
       });
 
       setLastActionBanner(null);
@@ -681,6 +858,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
         return false;
       }
       const effectiveSub = Math.min(awal, cleanAmount);
+      const liveEntryIdBase = makeLiveEntryId();
+      const liveEntryIdSub = makeLiveEntryId();
 
       ensureEditStarted(awal);
       setTallies((prev) => ({
@@ -688,11 +867,38 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
         [kodeStok]: {
           fisikAwal: awal,
           steps: [
-            { id: makeStepId(), delta: awal, spot: 'Fisik awal', ts: Date.now() },
-            { id: makeStepId(), delta: -effectiveSub, spot, ts: Date.now() + 1 },
+            {
+              id: makeStepId(),
+              liveEntryId: liveEntryIdBase,
+              delta: awal,
+              spot: 'Fisik awal',
+              ts: Date.now(),
+            },
+            {
+              id: makeStepId(),
+              liveEntryId: liveEntryIdSub,
+              delta: -effectiveSub,
+              spot,
+              ts: Date.now() + 1,
+            },
           ],
         },
       }));
+
+      pushLiveEntry({
+        entryId: liveEntryIdBase,
+        kodeStok,
+        section: 'Fisik awal',
+        delta: awal,
+        notes: `Baseline fisik awal: ${awal}`,
+      });
+      pushLiveEntry({
+        entryId: liveEntryIdSub,
+        kodeStok,
+        section: spot,
+        delta: -effectiveSub,
+        notes: spot ? `-${effectiveSub} (${spot})` : `-${effectiveSub}`,
+      });
 
       setLastActionBanner(null);
       setError(null);
@@ -780,6 +986,14 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   const handleCancelActiveItem = () => {
     if (!activeEdit || savingItem) return;
     const { kodeStok, prevTally } = activeEdit;
+    // Remove any live entries that were staged during this cancelled edit
+    const currentSteps = tallies[kodeStok]?.steps || [];
+    const prevStepIds = new Set((prevTally?.steps || []).map((s) => s.id));
+    for (const s of currentSteps) {
+      if (!prevStepIds.has(s.id) && s.liveEntryId) {
+        deleteLiveEntry(s.liveEntryId);
+      }
+    }
     setTallies((prev) => {
       if (prevTally) {
         return { ...prev, [kodeStok]: prevTally };
@@ -798,6 +1012,11 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     if (!guardActiveEdit(kodeStok)) return;
     const existing = tallies[kodeStok];
     if (!existing) return;
+
+    const removedStep = existing.steps.find((s) => s.id === stepId);
+    if (removedStep?.liveEntryId) {
+      deleteLiveEntry(removedStep.liveEntryId);
+    }
 
     const nextSteps = existing.steps.filter((s) => s.id !== stepId);
 
@@ -846,10 +1065,22 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     if (!effectiveLocationId) return [];
     const inLoc = uniqueItems.filter((it) => {
       const hasLedger = ledgerByKey.has(`${it.kodeStok}__${effectiveLocationId}`);
-      return hasLedger || Boolean(tallies[it.kodeStok]) || savedEntryByCode.has(it.kodeStok);
+      return (
+        hasLedger ||
+        Boolean(tallies[it.kodeStok]) ||
+        savedEntryByCode.has(it.kodeStok) ||
+        priorCarryForwardMap.has(it.kodeStok)
+      );
     });
     return inLoc.length > 0 ? inLoc : uniqueItems;
-  }, [uniqueItems, effectiveLocationId, ledgerByKey, tallies, savedEntryByCode]);
+  }, [
+    uniqueItems,
+    effectiveLocationId,
+    ledgerByKey,
+    tallies,
+    savedEntryByCode,
+    priorCarryForwardMap,
+  ]);
 
   const baseScopeItems = useMemo(() => {
     if (scopeFilter === 'checked') {
@@ -869,21 +1100,12 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   const matchesUncheckedFilter = (kodeStok: string): boolean =>
     !tallies[kodeStok] || Boolean(activeEdit && activeEdit.kodeStok === kodeStok && !activeEdit.prevTally);
 
-  const hasPrevStockForItem = (kodeStok: string): boolean => {
-    const existing = tallies[kodeStok];
-    if (existing) return existing.fisikAwal > 0;
-    const savedAwal = savedEntryByCode.get(kodeStok);
-    if (savedAwal !== undefined) return savedAwal > 0;
-    const ledger = effectiveLocationId
-      ? ledgerByKey.get(`${kodeStok}__${effectiveLocationId}`)
-      : undefined;
-    return ledger ? ledger.fisik > 0 : false;
-  };
+  const hasPrevStockForItem = (kodeStok: string): boolean => getFisikAwal(kodeStok) > 0;
 
   const hasSelisihForItem = (kodeStok: string): boolean => {
     const entry = tallies[kodeStok];
     if (!entry) return false;
-    return sumSteps(entry.steps) !== entry.fisikAwal;
+    return sumSteps(entry.steps) !== getFisikAwal(kodeStok);
   };
 
   const uncheckedBaseItems = useMemo(
@@ -898,12 +1120,19 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
   const prevStockCount = useMemo(
     () => baseScopeItems.filter((it) => hasPrevStockForItem(it.kodeStok)).length,
-    [baseScopeItems, tallies, savedEntryByCode, effectiveLocationId, ledgerByKey]
+    [
+      baseScopeItems,
+      tallies,
+      savedEntryByCode,
+      priorCarryForwardMap,
+      effectiveLocationId,
+      ledgerByKey,
+    ]
   );
 
   const selisihCount = useMemo(
     () => baseScopeItems.filter((it) => hasSelisihForItem(it.kodeStok)).length,
-    [baseScopeItems, tallies]
+    [baseScopeItems, tallies, savedEntryByCode, priorCarryForwardMap, effectiveLocationId, ledgerByKey]
   );
 
   // Search works across ALL master items so searching any item immediately surfaces it,
@@ -997,6 +1226,136 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     gridTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
+  // Real-time live entries from OTHER teammates at this location & date
+  const otherLiveByCode = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        totalDelta: number;
+        entryCount: number;
+        details: { actorId: string; actorName: string; section: string; qty: number }[];
+      }
+    >();
+    if (!effectiveLocationId) return map;
+
+    const grouped = new Map<
+      string,
+      Map<string, { actorId: string; actorName: string; section: string; qty: number }>
+    >();
+
+    for (const e of opnameLiveEntries) {
+      if (e.locationId !== effectiveLocationId || e.checkDate !== checkDate) continue;
+      if (e.actorId === profile.id) continue;
+
+      const sec = (e.section || '').trim() || 'Umum / Tanpa Bagian';
+      const detailKey = `${e.actorId}__${sec}`;
+      let itemMap = grouped.get(e.kodeStok);
+      if (!itemMap) {
+        itemMap = new Map();
+        grouped.set(e.kodeStok, itemMap);
+      }
+      const prev = itemMap.get(detailKey) || {
+        actorId: e.actorId,
+        actorName: e.actorName || 'Petugas',
+        section: sec,
+        qty: 0,
+      };
+      prev.qty += e.delta;
+      itemMap.set(detailKey, prev);
+
+      const summary = map.get(e.kodeStok) || { totalDelta: 0, entryCount: 0, details: [] };
+      summary.totalDelta += e.delta;
+      summary.entryCount += 1;
+      map.set(e.kodeStok, summary);
+    }
+
+    for (const [code, itemMap] of grouped.entries()) {
+      const summary = map.get(code);
+      if (summary) {
+        summary.details = Array.from(itemMap.values());
+      }
+    }
+    return map;
+  }, [opnameLiveEntries, effectiveLocationId, checkDate, profile.id]);
+
+  // Count of live items in current active/monitored location for the badge on "Hasil Sementara (Live)"
+  const liveEntriesCountForCurrentLoc = useMemo(() => {
+    const targetLoc = effectiveLocationId || liveViewLocationId;
+    if (!targetLoc) return 0;
+    const codes = new Set<string>();
+    for (const e of opnameLiveEntries) {
+      if (e.locationId === targetLoc && e.checkDate === checkDate) {
+        codes.add(e.kodeStok);
+      }
+    }
+    return codes.size;
+  }, [opnameLiveEntries, effectiveLocationId, liveViewLocationId, checkDate]);
+
+  // Merged team items for Finish Opname (combines current user's tallies + other teammates' live inputs cleanly)
+  const mergedFinishItems = useMemo(() => {
+    const allCodes = new Set<string>(checkedCodes);
+    for (const code of otherLiveByCode.keys()) {
+      allCodes.add(code);
+    }
+    const list: {
+      kodeStok: string;
+      fisikAwal: number;
+      selfQty: number;
+      otherQty: number;
+      totalTeamQty: number;
+      notes: string;
+      hasOther: boolean;
+    }[] = [];
+
+    for (const kodeStok of allCodes) {
+      const t = tallies[kodeStok];
+      const other = otherLiveByCode.get(kodeStok);
+      const ledger = effectiveLocationId
+        ? ledgerByKey.get(`${kodeStok}__${effectiveLocationId}`)
+        : undefined;
+      const fisikAwal = resolveOpeningStock({
+        kodeStok,
+        savedFisikAwal: savedEntryByCode.get(kodeStok),
+        priorCarryForwardMap,
+        ledger,
+      });
+      const selfQty = t ? sumSteps(t.steps) : 0;
+      const otherQty = other ? other.totalDelta : 0;
+      const totalTeamQty = Math.max(0, selfQty + otherQty);
+
+      const noteParts: string[] = [];
+      if (t) {
+        const ownNotes = formatBreakdownNotes(t.steps);
+        if (ownNotes) noteParts.push(ownNotes);
+      }
+      if (other && other.details.length > 0) {
+        const teamSummary = other.details
+          .map((d) => `${d.actorName} [${d.section}: ${d.qty >= 0 ? `+${d.qty}` : d.qty}]`)
+          .join(', ');
+        noteParts.push(`Tim lain: ${teamSummary}`);
+      }
+
+      list.push({
+        kodeStok,
+        fisikAwal,
+        selfQty,
+        otherQty,
+        totalTeamQty,
+        notes: noteParts.join(' | ').slice(0, 200),
+        hasOther: Boolean(other && other.entryCount > 0),
+      });
+    }
+    return list;
+  }, [
+    checkedCodes,
+    otherLiveByCode,
+    tallies,
+    effectiveLocationId,
+    ledgerByKey,
+    savedEntryByCode,
+    priorCarryForwardMap,
+  ]);
+
   const kpi = useMemo(() => {
     let totalSteps = 0;
     let totalCountedQty = 0;
@@ -1005,28 +1364,37 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     for (const code of checkedCodes) {
       const entry = tallies[code];
       if (!entry) continue;
-      const total = sumSteps(entry.steps);
       totalSteps += entry.steps.length;
-      totalCountedQty += total;
-      totalAwalChecked += entry.fisikAwal;
-      if (total !== entry.fisikAwal) diffItems++;
+    }
+    for (const item of mergedFinishItems) {
+      totalCountedQty += item.totalTeamQty;
+      totalAwalChecked += item.fisikAwal;
+      if (item.totalTeamQty !== item.fisikAwal) diffItems++;
     }
     return {
-      checkedItems: checkedCodes.length,
+      checkedItems: mergedFinishItems.length,
+      selfCheckedItems: checkedCodes.length,
+      otherCheckedItems: otherLiveByCode.size,
       totalSteps,
       totalCountedQty,
       netSelisih: totalCountedQty - totalAwalChecked,
       diffItems,
     };
-  }, [checkedCodes, tallies]);
+  }, [checkedCodes, tallies, mergedFinishItems, otherLiveByCode.size]);
 
-  // Per-location item count & draft indicator for Step 1 Location Picker
+  // Per-location item count, draft indicator & live team stats for Step 1 Location Picker (ALL active locations)
   const locationCardMeta = useMemo(() => {
     const map = new Map<
       string,
-      { itemCount: number; draftCount: number; hasSavedToday: boolean }
+      {
+        itemCount: number;
+        draftCount: number;
+        hasSavedToday: boolean;
+        liveItemCount: number;
+        liveActorCount: number;
+      }
     >();
-    for (const loc of allowedLocations) {
+    for (const loc of activeLocations) {
       let itemCount = 0;
       for (const it of uniqueItems) {
         if (ledgerByKey.has(`${it.kodeStok}__${loc.id}`)) itemCount++;
@@ -1036,10 +1404,24 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       const hasSavedToday = opnameSessions.some(
         (s) => s.locationId === loc.id && s.checkDate === checkDate
       );
-      map.set(loc.id, { itemCount, draftCount, hasSavedToday });
+      const liveCodes = new Set<string>();
+      const liveActors = new Set<string>();
+      for (const e of opnameLiveEntries) {
+        if (e.locationId === loc.id && e.checkDate === checkDate) {
+          liveCodes.add(e.kodeStok);
+          liveActors.add(e.actorId);
+        }
+      }
+      map.set(loc.id, {
+        itemCount,
+        draftCount,
+        hasSavedToday,
+        liveItemCount: liveCodes.size,
+        liveActorCount: liveActors.size,
+      });
     }
     return map;
-  }, [allowedLocations, uniqueItems, ledgerByKey, checkDate, opnameSessions]);
+  }, [activeLocations, uniqueItems, ledgerByKey, checkDate, opnameSessions, opnameLiveEntries]);
 
   const offlineLogsCount = useMemo(
     () => opnameLogs.filter((lg) => Boolean(lg.syncedFromOffline)).length,
@@ -1079,7 +1461,25 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
   const handleSelectLocation = (locId: string) => {
     if (effectiveLocationId && locId !== effectiveLocationId && !guardActiveEdit()) return;
+    const loc = activeLocations.find((l) => l.id === locId);
+    if (!loc) return;
+
+    const canInputLoc = canUserAccessLocation(profile, locId);
+    const lockedToAnother = Boolean(
+      activeOpnameFocus && activeOpnameFocus.locationId !== locId
+    );
+
+    // If user cannot input here OR another location is currently locked in Opname Focus Mode,
+    // open this location in Live View-Only mode instead of allowing input.
+    if (!canInputLoc || lockedToAnother) {
+      setLiveViewLocationId(locId);
+      setSubView('live_results');
+      setError(null);
+      return;
+    }
+
     setSelectedLocationId(locId);
+    setLiveViewLocationId(locId);
     setActiveSection('');
     setCardSpotInput({});
     setCompletedSummary(null);
@@ -1091,6 +1491,29 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     setActiveEdit(null);
     setCurrentPage(1);
     setError(null);
+    setSubView('grid');
+
+    onStartOpnameFocus?.({
+      locationId: loc.id,
+      locationCode: loc.code,
+      locationName: loc.name,
+      checkDate,
+    });
+  };
+
+  const handleOpenViewOnlyLive = (locId: string) => {
+    setLiveViewLocationId(locId);
+    setSubView('live_results');
+    setError(null);
+  };
+
+  const handleExitFocusMode = () => {
+    if (!guardActiveEdit()) return;
+    onExitOpnameFocus?.();
+    setSelectedLocationId('');
+    setCompletedSummary(null);
+    setSearchQuery('');
+    setSubView('grid');
   };
 
   const handleOpenFinishModal = () => {
@@ -1106,7 +1529,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       gridTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       return;
     }
-    if (checkedCodes.length === 0) {
+    if (mergedFinishItems.length === 0) {
       setError('Belum ada barang yang dihitung. Tambah atau kurangi stok barang terlebih dahulu.');
       return;
     }
@@ -1124,7 +1547,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       setError(`Simpan perubahan pada ${activeEdit.kodeStok} terlebih dahulu sebelum menyelesaikan opname.`);
       return;
     }
-    if (checkedCodes.length === 0) {
+    if (mergedFinishItems.length === 0) {
       setError('Belum ada barang yang dihitung.');
       return;
     }
@@ -1133,15 +1556,12 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     setSaving(true);
     setError(null);
     try {
-      const entries = checkedCodes.map((kodeStok) => {
-        const t = tallies[kodeStok];
-        return {
-          kodeStok,
-          fisikAwal: t.fisikAwal,
-          fisikSesudah: sumSteps(t.steps),
-          notes: formatBreakdownNotes(t.steps),
-        };
-      });
+      const entries = mergedFinishItems.map((m) => ({
+        kodeStok: m.kodeStok,
+        fisikAwal: m.fisikAwal,
+        fisikSesudah: m.totalTeamQty,
+        notes: m.notes,
+      }));
 
       const changedCount = entries.filter((e) => e.fisikSesudah !== e.fisikAwal).length;
       const totalCountedQty = entries.reduce((sum, e) => sum + e.fisikSesudah, 0);
@@ -1181,6 +1601,9 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
         }),
       });
 
+      // Exit Opname Focus Mode once opname is officially finished so normal menus return
+      onExitOpnameFocus?.();
+
       onOpnameSaved(
         res.queuedOffline
           ? `Opname selesai (${entries.length} barang) disimpan ke antrean offline.`
@@ -1194,10 +1617,10 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     }
   };
 
-  if (allowedLocations.length === 0) {
+  if (activeLocations.length === 0) {
     return (
       <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-sm text-slate-600">
-        Belum ada lokasi aktif yang dapat diakses oleh akun Anda untuk melakukan opname.
+        Belum ada lokasi aktif yang tersedia untuk opname.
       </div>
     );
   }
@@ -1208,20 +1631,45 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
-            {isAdmin ? (
-              <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
-                <button
-                  type="button"
-                  onClick={() => setSubView('grid')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    subView === 'grid'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <LayoutGrid className="w-3.5 h-3.5 text-blue-600" />
-                  Opname / Cek Stok
-                </button>
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setSubView('grid')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  subView === 'grid'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5 text-blue-600" />
+                {activeOpnameFocus ? `Input Opname (${activeOpnameFocus.locationCode})` : 'Opname / Cek Stok'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (effectiveLocationId && !liveViewLocationId) {
+                    setLiveViewLocationId(effectiveLocationId);
+                  }
+                  setSubView('live_results');
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  subView === 'live_results'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <span className="relative flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+                </span>
+                Hasil Sementara (Live)
+                {liveEntriesCountForCurrentLoc > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-mono font-bold">
+                    {liveEntriesCountForCurrentLoc}
+                  </span>
+                )}
+              </button>
+              {isAdmin && !activeOpnameFocus && (
                 <button
                   type="button"
                   onClick={() => setSubView('logs')}
@@ -1240,17 +1688,10 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                     </span>
                   )}
                 </button>
-              </div>
-            ) : (
-              <div className="flex items-center gap-2">
-                <ClipboardCheck className="w-4 h-4 text-blue-600" />
-                <h2 className="text-sm font-semibold text-slate-900">
-                  Opname / Cek Stok Lokasi
-                </h2>
-              </div>
-            )}
+              )}
+            </div>
 
-            {subView === 'grid' && (
+            {subView === 'grid' && !activeOpnameFocus && (
               <div className="flex items-center gap-2 text-xs text-slate-500">
                 <span className={effectiveLocationId ? 'text-slate-500' : 'font-semibold text-slate-900'}>
                   1. Pilih Lokasi
@@ -1274,7 +1715,17 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {subView === 'grid' && effectiveLocationId && !completedSummary && (
+            {activeOpnameFocus && !completedSummary && (
+              <button
+                type="button"
+                onClick={handleExitFocusMode}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Keluar Mode Opname
+              </button>
+            )}
+            {!activeOpnameFocus && subView === 'grid' && effectiveLocationId && !completedSummary && (
               <button
                 type="button"
                 onClick={() => {
@@ -1289,7 +1740,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                 Ganti Lokasi
               </button>
             )}
-            {onBackToInventory && (
+            {onBackToInventory && !activeOpnameFocus && (
               <button
                 type="button"
                 onClick={onBackToInventory}
@@ -1301,12 +1752,12 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             {subView === 'grid' && effectiveLocationId && !completedSummary && (
               <button
                 type="button"
-                disabled={saving || checkedCodes.length === 0}
+                disabled={saving || mergedFinishItems.length === 0}
                 onClick={handleOpenFinishModal}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                Selesaikan Opname ({checkedCodes.length} Barang)
+                Selesaikan Opname ({mergedFinishItems.length} Barang)
               </button>
             )}
           </div>
@@ -1314,9 +1765,37 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       </div>
 
       {/* =================================================================== */}
-      {/* ADMIN OPNAME AUDIT LOG VIEW                                         */}
+      {/* HASIL SEMENTARA LIVE (PER BAGIAN & PER PETUGAS + VIEW-ONLY LOCK)    */}
       {/* =================================================================== */}
-      {subView === 'logs' && isAdmin ? (
+      {subView === 'live_results' ? (
+        <OpnameLiveResultsPanel
+          items={uniqueItems}
+          locations={activeLocations}
+          ledgerByKey={ledgerByKey}
+          opnameLiveEntries={opnameLiveEntries}
+          opnameSessions={opnameSessions}
+          profile={profile}
+          selectedLocationId={liveViewLocationId || effectiveLocationId || activeLocations[0]?.id || ''}
+          checkDate={checkDate}
+          lockedOpnameLocationId={activeOpnameFocus?.locationId || effectiveLocationId || undefined}
+          onChangeLocation={(locId) => setLiveViewLocationId(locId)}
+          onChangeDate={(nextDate) => {
+            if (!activeOpnameFocus) {
+              setCheckDate(nextDate);
+            }
+          }}
+          onBackToInput={
+            effectiveLocationId
+              ? () => {
+                  setSubView('grid');
+                }
+              : undefined
+          }
+        />
+      ) : subView === 'logs' && isAdmin && !activeOpnameFocus ? (
+        /* =================================================================== */
+        /* ADMIN OPNAME AUDIT LOG VIEW                                         */
+        /* =================================================================== */
         <div className="space-y-4">
           <div className="bg-white border border-slate-200 rounded-xl p-4">
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-[1fr_auto_auto_auto_auto] gap-3">
@@ -1530,9 +2009,9 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                 Pilih Lokasi untuk Mulai Opname / Cek Stok
               </h2>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Tentukan lokasi cabang dan tanggal pengecekan terlebih dahulu. Setelah lokasi
-                dipilih, Anda dapat mencari barang, melihat katalog 3×5 per halaman, menambah atau
-                mengurangi stok jika salah input, lalu menandai opname selesai.
+                Saat opname dimulai di satu lokasi, aplikasi akan masuk ke Mode Fokus Opname (hanya
+                menampilkan Input Opname &amp; Hasil Sementara Live). Lokasi yang tidak memiliki
+                akses input ditutup sebagai Hanya Lihat (View Only).
               </p>
             </div>
 
@@ -1551,97 +2030,122 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             </div>
           </div>
 
-          {allowedLocations.length === 0 ? (
-            <div className="rounded-xl border border-amber-200 bg-amber-50 p-6 text-center space-y-1.5">
-              <p className="text-sm font-semibold text-amber-900">
-                Belum Ada Lokasi yang Dapat Diakses (0 Lokasi)
-              </p>
-              <p className="text-xs text-amber-800 max-w-md mx-auto">
-                Akun Anda saat ini belum ditetapkan ke lokasi cabang mana pun. Hubungi Admin Pusat
-                pada menu Lokasi &amp; Akses untuk menambahkan akses lokasi.
-              </p>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {allowedLocations.map((loc) => {
-                const meta = locationCardMeta.get(loc.id);
-                const locSections = loc.sections || [];
-                return (
-                  <button
-                    key={loc.id}
-                    type="button"
-                    onClick={() => handleSelectLocation(loc.id)}
-                    className="group text-left bg-white border border-slate-200 hover:border-blue-500 rounded-xl p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-                  >
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-xs font-semibold text-blue-700">
-                          {loc.code}
-                        </span>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {activeLocations.map((loc) => {
+              const meta = locationCardMeta.get(loc.id);
+              const locSections = loc.sections || [];
+              const canInput = canUserAccessLocation(profile, loc.id);
+              return (
+                <div
+                  key={loc.id}
+                  onClick={() =>
+                    canInput ? handleSelectLocation(loc.id) : handleOpenViewOnlyLive(loc.id)
+                  }
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      if (canInput) handleSelectLocation(loc.id);
+                      else handleOpenViewOnlyLive(loc.id);
+                    }
+                  }}
+                  className={`group text-left rounded-xl p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 border ${
+                    canInput
+                      ? 'bg-white border-slate-200 hover:border-blue-500'
+                      : 'bg-slate-50/80 border-slate-200 hover:border-amber-400'
+                  }`}
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-xs font-semibold text-blue-700">
+                        {loc.code}
+                      </span>
+                      {canInput ? (
                         <Building2 className="w-4 h-4 text-slate-400 group-hover:text-blue-600 transition-colors" />
-                      </div>
-                      <h3 className="text-base font-semibold text-slate-900 leading-snug">
-                        {loc.name}
-                      </h3>
-                      {(loc.city || loc.address) && (
-                        <p className="text-xs text-slate-500 line-clamp-2">
-                          {[loc.address, loc.city].filter(Boolean).join(' · ')}
-                        </p>
-                      )}
-                      {locSections.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-1 pt-1">
-                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 mr-0.5">
-                            <Layers className="w-3 h-3 text-slate-400" />
-                            Bagian:
-                          </span>
-                          {locSections.slice(0, 4).map((sec) => (
-                            <span
-                              key={sec}
-                              className="px-1.5 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-700 rounded"
-                            >
-                              {sec}
-                            </span>
-                          ))}
-                          {locSections.length > 4 && (
-                            <span className="text-[11px] text-slate-500">
-                              +{locSections.length - 4}
-                            </span>
-                          )}
-                        </div>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 border border-amber-200 text-[10px] font-semibold text-amber-900">
+                          <Eye className="w-3 h-3" />
+                          Ditutup · View Only
+                        </span>
                       )}
                     </div>
-
-                    <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-3 text-xs">
-                      <div className="text-slate-600">
-                        <span className="font-mono tabular-nums font-semibold text-slate-900">
-                          {meta?.itemCount ?? 0}
-                        </span>{' '}
-                        barang
-                        {meta && meta.draftCount > 0 && (
-                          <>
-                            <span className="mx-1.5 text-slate-300">·</span>
-                            <span className="font-medium text-amber-700">
-                              Draf {meta.draftCount} item
-                            </span>
-                          </>
-                        )}
-                        {meta && meta.draftCount === 0 && meta.hasSavedToday && (
-                          <>
-                            <span className="mx-1.5 text-slate-300">·</span>
-                            <span className="font-medium text-emerald-700">Sudah opname</span>
-                          </>
+                    <h3 className="text-base font-semibold text-slate-900 leading-snug">
+                      {loc.name}
+                    </h3>
+                    {(loc.city || loc.address) && (
+                      <p className="text-xs text-slate-500 line-clamp-2">
+                        {[loc.address, loc.city].filter(Boolean).join(' · ')}
+                      </p>
+                    )}
+                    {locSections.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 pt-1">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 mr-0.5">
+                          <Layers className="w-3 h-3 text-slate-400" />
+                          Bagian:
+                        </span>
+                        {locSections.slice(0, 4).map((sec) => (
+                          <span
+                            key={sec}
+                            className="px-1.5 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-700 rounded"
+                          >
+                            {sec}
+                          </span>
+                        ))}
+                        {locSections.length > 4 && (
+                          <span className="text-[11px] text-slate-500">
+                            +{locSections.length - 4}
+                          </span>
                         )}
                       </div>
+                    )}
+                    {meta && meta.liveItemCount > 0 && (
+                      <div className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] font-medium text-emerald-800">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                        <span>
+                          Live: {meta.liveItemCount} item · {meta.liveActorCount} petugas
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-3 text-xs">
+                    <div className="text-slate-600">
+                      <span className="font-mono tabular-nums font-semibold text-slate-900">
+                        {meta?.itemCount ?? 0}
+                      </span>{' '}
+                      barang
+                      {canInput && meta && meta.draftCount > 0 && (
+                        <>
+                          <span className="mx-1.5 text-slate-300">·</span>
+                          <span className="font-medium text-amber-700">
+                            Draf {meta.draftCount} item
+                          </span>
+                        </>
+                      )}
+                      {meta && meta.draftCount === 0 && meta.hasSavedToday && (
+                        <>
+                          <span className="mx-1.5 text-slate-300">·</span>
+                          <span className="font-medium text-emerald-700">Sudah opname</span>
+                        </>
+                      )}
+                    </div>
+                    {canInput ? (
                       <span className="inline-flex items-center gap-1 font-semibold text-blue-700 group-hover:translate-x-0.5 transition-transform whitespace-nowrap shrink-0">
-                        Pilih Lokasi
+                        Mulai Opname
                         <ArrowRight className="w-3.5 h-3.5" />
                       </span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
+                    ) : (
+                      <span className="inline-flex items-center gap-1 font-semibold text-amber-800 group-hover:translate-x-0.5 transition-transform whitespace-nowrap shrink-0">
+                        Lihat Hasil Live
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       ) : completedSummary ? (
         /* =================================================================== */
@@ -1757,19 +2261,30 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
               <div>
                 <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 mb-1.5">
                   <MapPin className="w-3.5 h-3.5 text-blue-600" />
-                  Lokasi Aktif
+                  Lokasi Aktif (Input Terkunci)
                 </label>
                 <select
                   value={effectiveLocationId}
                   onChange={(e) => handleSelectLocation(e.target.value)}
-                  disabled={allowedLocations.length <= 1}
+                  disabled={activeLocations.length <= 1}
                   className="w-full px-3 py-2 text-sm font-medium bg-white border border-slate-200 rounded-lg text-slate-900 disabled:bg-slate-50"
                 >
-                  {allowedLocations.map((loc) => (
-                    <option key={loc.id} value={loc.id}>
-                      {loc.code} — {loc.name}
-                    </option>
-                  ))}
+                  {activeLocations.map((loc) => {
+                    const isCurrent = loc.id === effectiveLocationId;
+                    const canInputLoc =
+                      canUserAccessLocation(profile, loc.id) &&
+                      (!activeOpnameFocus || loc.id === activeOpnameFocus.locationId);
+                    return (
+                      <option key={loc.id} value={loc.id}>
+                        {loc.code} — {loc.name}{' '}
+                        {isCurrent
+                          ? '(Aktif Input)'
+                          : canInputLoc
+                            ? ''
+                            : '(Ditutup / View Only)'}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
 
@@ -1785,6 +2300,14 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                     if (chosen && chosen !== checkDate) {
                       if (!guardActiveEdit()) return;
                       setCheckDate(chosen);
+                      if (selectedLocation && activeOpnameFocus && onStartOpnameFocus) {
+                        onStartOpnameFocus({
+                          locationId: selectedLocation.id,
+                          locationCode: selectedLocation.code,
+                          locationName: selectedLocation.name,
+                          checkDate: chosen,
+                        });
+                      }
                     }
                   }}
                   highlightedDates={locationSessionDates}
@@ -2052,7 +2575,11 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                 {kpi.checkedItems}
               </div>
               <div className="mt-0.5 text-[11px] text-slate-500">
-                {draftRestored ? 'Draf otomatis dipulihkan' : `Dari ${locationItems.length} item lokasi`}
+                {kpi.otherCheckedItems > 0
+                  ? `Anda: ${kpi.selfCheckedItems} · Orang lain (Live): ${kpi.otherCheckedItems}`
+                  : draftRestored
+                    ? 'Draf otomatis dipulihkan'
+                    : `Dari ${locationItems.length} item lokasi`}
               </div>
             </div>
             <div className="p-4">
@@ -2440,9 +2967,14 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {paginatedItems.map((item) => {
                 const tally = tallies[item.kodeStok] || null;
+                const otherLive = otherLiveByCode.get(item.kodeStok) || null;
                 const fisikAwal = getFisikAwal(item.kodeStok);
                 const totalCek = tally ? sumSteps(tally.steps) : null;
-                const selisih = totalCek !== null ? totalCek - fisikAwal : null;
+                const combinedTeamTotal =
+                  totalCek !== null || otherLive
+                    ? Math.max(0, (totalCek ?? 0) + (otherLive?.totalDelta ?? 0))
+                    : null;
+                const selisih = combinedTeamTotal !== null ? combinedTeamTotal - fisikAwal : null;
                 const qtyVal = cardQtyInput[item.kodeStok] ?? '';
                 const spotVal = cardSpotInput[item.kodeStok] ?? '';
                 const isSpotExpanded = expandedSpotCard === item.kodeStok;
@@ -2523,15 +3055,19 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                           </div>
                         </div>
                         <div className="px-1.5">
-                          <div className="text-[11px] text-blue-700 font-medium">Hasil Cek</div>
+                          <div className="text-[11px] text-blue-700 font-medium">
+                            {otherLive ? 'Total Tim' : 'Hasil Cek'}
+                          </div>
                           <div
                             className={`font-mono tabular-nums text-sm ${
-                              totalCek !== null
+                              combinedTeamTotal !== null
                                 ? 'font-bold text-blue-700'
                                 : 'font-normal text-slate-400'
                             }`}
                           >
-                            {totalCek !== null ? totalCek.toLocaleString('id-ID') : '—'}
+                            {combinedTeamTotal !== null
+                              ? combinedTeamTotal.toLocaleString('id-ID')
+                              : '—'}
                           </div>
                         </div>
                         <div className="px-1.5">
@@ -2555,6 +3091,37 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                           </div>
                         </div>
                       </div>
+
+                      {/* Live Other Contributors Strip (real-time from Firestore) */}
+                      {otherLive && otherLive.details.length > 0 && (
+                        <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-2 space-y-1">
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="inline-flex items-center gap-1 font-semibold text-indigo-900">
+                              <Users className="w-3 h-3 text-indigo-600 shrink-0" />
+                              Sudah diinput orang lain (Live)
+                            </span>
+                            <span className="font-mono font-bold text-indigo-800">
+                              {otherLive.totalDelta >= 0
+                                ? `+${otherLive.totalDelta.toLocaleString('id-ID')}`
+                                : otherLive.totalDelta.toLocaleString('id-ID')}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            {otherLive.details.map((d, idx) => (
+                              <span
+                                key={`${d.actorId}-${d.section}-${idx}`}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-[10px] font-medium text-indigo-950"
+                              >
+                                <span className="font-semibold">{d.actorName}</span>
+                                <span className="text-indigo-700">· {d.section}:</span>
+                                <span className="font-mono font-bold">
+                                  {d.qty >= 0 ? `+${d.qty}` : d.qty}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       {/* Bagian / Lantai Quick Picker (shown on card when location has configured sections) */}
                       {locationSections.length > 0 && (() => {
@@ -3013,12 +3580,12 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                disabled={saving || checkedCodes.length === 0}
+                disabled={saving || mergedFinishItems.length === 0}
                 onClick={handleOpenFinishModal}
                 className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                Selesaikan Opname ({checkedCodes.length} Barang)
+                Selesaikan Opname ({mergedFinishItems.length} Barang)
               </button>
             </div>
           </div>
@@ -3111,32 +3678,36 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {checkedCodes.map((code) => {
-                        const t = tallies[code];
-                        const it = itemByCode.get(code);
-                        if (!t) return null;
-                        const total = sumSteps(t.steps);
-                        const diff = total - t.fisikAwal;
+                      {mergedFinishItems.map((m) => {
+                        const it = itemByCode.get(m.kodeStok);
+                        const diff = m.totalTeamQty - m.fisikAwal;
                         return (
-                          <tr key={code}>
+                          <tr key={m.kodeStok}>
                             <td className="py-2 px-3">
-                              <div className="font-mono font-semibold text-blue-700">{code}</div>
-                              <div className="text-slate-800 truncate max-w-[260px]">
-                                {it?.name || code}
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono font-semibold text-blue-700">
+                                  {m.kodeStok}
+                                </span>
+                                {m.hasOther && (
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 text-[10px] font-semibold">
+                                    Gabungan Tim
+                                  </span>
+                                )}
                               </div>
-                              {t.steps.some(
-                                (s) => s.spot && s.spot !== 'Tersimpan' && s.spot !== 'Fisik awal'
-                              ) && (
+                              <div className="text-slate-800 truncate max-w-[260px]">
+                                {it?.name || m.kodeStok}
+                              </div>
+                              {m.notes && (
                                 <div className="text-[11px] text-slate-500 truncate max-w-[260px] mt-0.5">
-                                  {formatBreakdownNotes(t.steps)}
+                                  {m.notes}
                                 </div>
                               )}
                             </td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-600">
-                              {t.fisikAwal.toLocaleString('id-ID')}
+                              {m.fisikAwal.toLocaleString('id-ID')}
                             </td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-slate-900">
-                              {total.toLocaleString('id-ID')}
+                              {m.totalTeamQty.toLocaleString('id-ID')}
                             </td>
                             <td
                               className={`py-2 px-3 text-right font-mono tabular-nums font-semibold ${
@@ -3196,7 +3767,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
               </button>
               <button
                 type="button"
-                disabled={saving || checkedCodes.length === 0}
+                disabled={saving || mergedFinishItems.length === 0}
                 onClick={() => void handleConfirmFinishOpname()}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
               >
