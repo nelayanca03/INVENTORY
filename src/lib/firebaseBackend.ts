@@ -6,6 +6,7 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -110,6 +111,27 @@ function withCatalogPhoto(item: InventoryItem): InventoryItem {
   }
   const fallback = getDefaultCatalogPhotoUrl(item.kodeStok);
   return fallback ? { ...item, photoUrl: fallback } : item;
+}
+
+/**
+ * Best-effort cleanup of a replaced or deleted Master item photo stored in
+ * Firestore /item_photos (fbphoto://...). Non-blocking.
+ */
+async function cleanupReplacedPhoto(oldPhotoUrl: string, newPhotoUrl?: string): Promise<void> {
+  const prev = (oldPhotoUrl || '').trim();
+  const next = (newPhotoUrl || '').trim();
+  if (!prev || prev === next) return;
+
+  if (prev.startsWith('fbphoto://')) {
+    const oldPhotoId = prev.slice('fbphoto://'.length).trim();
+    if (oldPhotoId && /^[a-zA-Z0-9_-]+$/.test(oldPhotoId)) {
+      try {
+        await deleteDoc(doc(db, 'item_photos', oldPhotoId));
+      } catch {
+        // Non-blocking cleanup: ignore if already removed or uploader lacked delete rights
+      }
+    }
+  }
 }
 
 async function sha256Hex(input: string): Promise<string> {
@@ -662,6 +684,18 @@ export async function fetchFirebaseSnapshot(profile: UserProfile): Promise<AppSn
         : DEFAULT_PERIOD_LABEL,
     allowInsufficientStockTransfer: Boolean(settingsData.allowInsufficientStockTransfer),
     hasCustomMasterDeletePassword: Boolean(settingsData.hasCustomMasterDeletePassword),
+    cloudinaryCloudName:
+      typeof settingsData.cloudinaryCloudName === 'string'
+        ? settingsData.cloudinaryCloudName.trim()
+        : '',
+    cloudinaryUploadPreset:
+      typeof settingsData.cloudinaryUploadPreset === 'string'
+        ? settingsData.cloudinaryUploadPreset.trim()
+        : '',
+    cloudinaryFolder:
+      typeof settingsData.cloudinaryFolder === 'string' && settingsData.cloudinaryFolder.trim()
+        ? settingsData.cloudinaryFolder.trim()
+        : 'stoklintas-master',
     currentUser: profile,
     locations,
     items,
@@ -696,6 +730,9 @@ export function subscribeFirebaseLiveSnapshot(
     periodLabel: DEFAULT_PERIOD_LABEL,
     allowInsufficientStockTransfer: false,
     hasCustomMasterDeletePassword: false,
+    cloudinaryCloudName: '',
+    cloudinaryUploadPreset: '',
+    cloudinaryFolder: 'stoklintas-master',
     currentUser: profile,
     locations: [],
     items: [],
@@ -759,6 +796,14 @@ export function subscribeFirebaseLiveSnapshot(
             : DEFAULT_PERIOD_LABEL;
         state.allowInsufficientStockTransfer = Boolean(data.allowInsufficientStockTransfer);
         state.hasCustomMasterDeletePassword = Boolean(data.hasCustomMasterDeletePassword);
+        state.cloudinaryCloudName =
+          typeof data.cloudinaryCloudName === 'string' ? data.cloudinaryCloudName.trim() : '';
+        state.cloudinaryUploadPreset =
+          typeof data.cloudinaryUploadPreset === 'string' ? data.cloudinaryUploadPreset.trim() : '';
+        state.cloudinaryFolder =
+          typeof data.cloudinaryFolder === 'string' && data.cloudinaryFolder.trim()
+            ? data.cloudinaryFolder.trim()
+            : 'stoklintas-master';
         scheduleEmit();
       },
       handleErr(OperationType.GET, 'settings/main')
@@ -1197,6 +1242,68 @@ export async function handleFirebaseMutation(
     return { hasCustomMasterDeletePassword: true };
   }
 
+  // --- 4b. Cloudinary Free Unsigned Upload Setting (Central Admin) ---
+  if (method === 'PATCH' && cleanPath === '/api/settings/cloudinary') {
+    if (!isAdmin) {
+      throw new Error('Hanya Admin Pusat yang dapat mengatur penyimpanan foto Cloudinary.');
+    }
+    const clear = Boolean(body.clear);
+    const cloudName = clear ? '' : String(body.cloudName ?? '').trim().slice(0, 80);
+    const uploadPreset = clear ? '' : String(body.uploadPreset ?? '').trim().slice(0, 100);
+    const folder = clear
+      ? 'stoklintas-master'
+      : String(body.folder ?? 'stoklintas-master').trim().slice(0, 80) || 'stoklintas-master';
+
+    if (!clear) {
+      if (!cloudName || !uploadPreset) {
+        throw new Error('Cloud Name dan Unsigned Upload Preset wajib diisi.');
+      }
+      if (!/^[a-zA-Z0-9_-]+$/.test(cloudName)) {
+        throw new Error('Cloud Name hanya boleh berisi huruf, angka, tanda hubung (-), atau garis bawah (_).');
+      }
+      if (!/^[a-zA-Z0-9_-]+$/.test(uploadPreset)) {
+        throw new Error('Upload Preset hanya boleh berisi huruf, angka, tanda hubung (-), atau garis bawah (_).');
+      }
+      if (!/^[a-zA-Z0-9_/-]*$/.test(folder)) {
+        throw new Error('Nama folder hanya boleh berisi huruf, angka, /, -, atau _.');
+      }
+    }
+
+    const settingsRef = doc(db, 'settings', 'main');
+    try {
+      const snap = await getDoc(settingsRef);
+      if (snap.exists()) {
+        await updateDoc(settingsRef, {
+          cloudinaryCloudName: cloudName,
+          cloudinaryUploadPreset: uploadPreset,
+          cloudinaryFolder: folder,
+          updatedBy: uid,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(settingsRef, {
+          periodLabel: DEFAULT_PERIOD_LABEL,
+          allowInsufficientStockTransfer: false,
+          seeded: false,
+          hasCustomMasterDeletePassword: false,
+          cloudinaryCloudName: cloudName,
+          cloudinaryUploadPreset: uploadPreset,
+          cloudinaryFolder: folder,
+          orgId: ORG_ID,
+          updatedBy: uid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, 'settings/main');
+    }
+    return {
+      cloudinaryCloudName: cloudName,
+      cloudinaryUploadPreset: uploadPreset,
+      cloudinaryFolder: folder,
+    };
+  }
+
   // --- 5. Locations Management (Central Admin) ---
   if (method === 'POST' && cleanPath === '/api/locations') {
     if (!isAdmin) throw new Error('Hanya Admin Pusat yang dapat menambahkan lokasi baru.');
@@ -1545,10 +1652,14 @@ export async function handleFirebaseMutation(
       }
     }
 
+    const oldPhotoUrl = String(snap.data().photoUrl ?? '');
     try {
       await updateDoc(itemRef, patch);
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `items/${itemDocId}`);
+    }
+    if (typeof patch.photoUrl === 'string' && patch.photoUrl !== oldPhotoUrl) {
+      void cleanupReplacedPhoto(oldPhotoUrl, patch.photoUrl);
     }
     return { item: { ...mapItemDoc(itemDocId, snap.data()), ...patch } };
   }
@@ -1578,6 +1689,7 @@ export async function handleFirebaseMutation(
       createdAt: serverTimestamp(),
     });
 
+    let oldPhotoUrl = '';
     if (attachToItem && kodeStok) {
       const itemDocId = encodeKodeStokDocId(kodeStok);
       const itemRef = doc(db, 'items', itemDocId);
@@ -1585,6 +1697,7 @@ export async function handleFirebaseMutation(
         handleFirestoreError(err, OperationType.GET, `items/${itemDocId}`)
       );
       if (itemSnap.exists()) {
+        oldPhotoUrl = String(itemSnap.data().photoUrl ?? '');
         batch.update(itemRef, {
           photoUrl,
           updatedAt: serverTimestamp(),
@@ -1596,6 +1709,9 @@ export async function handleFirebaseMutation(
       await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `item_photos/${photoId}`);
+    }
+    if (oldPhotoUrl && oldPhotoUrl !== photoUrl) {
+      void cleanupReplacedPhoto(oldPhotoUrl, photoUrl);
     }
     return { photoUrl };
   }
@@ -1631,9 +1747,14 @@ export async function handleFirebaseMutation(
       ]);
 
       const ops: BatchOp[] = [];
+      const deletedPhotoUrls: string[] = [];
       for (const d of stockSnap.docs) ops.push((b) => b.delete(d.ref));
       for (const d of opnameSnap.docs) ops.push((b) => b.delete(d.ref));
-      for (const d of itemsSnap.docs) ops.push((b) => b.delete(d.ref));
+      for (const d of itemsSnap.docs) {
+        const pUrl = String(d.data().photoUrl ?? '');
+        if (pUrl) deletedPhotoUrls.push(pUrl);
+        ops.push((b) => b.delete(d.ref));
+      }
       let deletedHistoryCount = 0;
       if (mutSnap) {
         for (const d of mutSnap.docs) ops.push((b) => b.delete(d.ref));
@@ -1651,6 +1772,9 @@ export async function handleFirebaseMutation(
         })
       );
       await commitChunkedBatches(ops, 'data/delete');
+      for (const pUrl of deletedPhotoUrls) {
+        void cleanupReplacedPhoto(pUrl);
+      }
       return {
         deletedItemCount: itemsSnap.docs.length,
         deletedStockCount: stockSnap.docs.length,
@@ -1735,10 +1859,13 @@ export async function handleFirebaseMutation(
     }
 
     let deletedItemCount = 0;
+    const orphanPhotoUrls: string[] = [];
     if (cleanOrphanItems) {
       for (const d of itemsSnap.docs) {
         const code = String(d.data().kodeStok ?? '');
         if (!remainingCodes.has(code)) {
+          const pUrl = String(d.data().photoUrl ?? '');
+          if (pUrl) orphanPhotoUrls.push(pUrl);
           ops.push((b) => b.delete(d.ref));
           deletedItemCount++;
         }
@@ -1755,6 +1882,9 @@ export async function handleFirebaseMutation(
     }
 
     await commitChunkedBatches(ops, 'data/delete');
+    for (const pUrl of orphanPhotoUrls) {
+      void cleanupReplacedPhoto(pUrl);
+    }
     return { deletedItemCount, deletedStockCount, deletedOpnameCount, deletedHistoryCount };
   }
 
@@ -1785,6 +1915,7 @@ export async function handleFirebaseMutation(
       getDocs(query(collection(db, 'opname_sessions'), where('orgId', '==', ORG_ID), limit(365))),
     ]);
 
+    const oldItemPhotoUrl = String(itemSnap.data().photoUrl ?? '');
     const ops: BatchOp[] = [];
     if (scope === 'all') {
       if (!isAdmin) {
@@ -1813,6 +1944,9 @@ export async function handleFirebaseMutation(
         }
       }
       await commitChunkedBatches(ops, `items/${itemDocId}`);
+      if (oldItemPhotoUrl) {
+        void cleanupReplacedPhoto(oldItemPhotoUrl);
+      }
       return { removedFromMaster: true, kodeStok };
     }
 
@@ -1868,6 +2002,9 @@ export async function handleFirebaseMutation(
     }
 
     await commitChunkedBatches(ops, `items/${itemDocId}`);
+    if (removedFromMaster && oldItemPhotoUrl) {
+      void cleanupReplacedPhoto(oldItemPhotoUrl);
+    }
     return { removedFromMaster, kodeStok };
   }
 
@@ -3108,13 +3245,26 @@ export async function handleFirebaseMutation(
       }
     }
 
+    const existingSettings = settingsSnap.exists() ? settingsSnap.data() : {};
     batch.set(
       doc(db, 'settings', 'main'),
       {
         periodLabel: DEFAULT_PERIOD_LABEL,
         allowInsufficientStockTransfer: false,
         seeded: true,
-        hasCustomMasterDeletePassword: Boolean(settingsSnap.exists() && settingsSnap.data().hasCustomMasterDeletePassword),
+        hasCustomMasterDeletePassword: Boolean(existingSettings.hasCustomMasterDeletePassword),
+        cloudinaryCloudName:
+          typeof existingSettings.cloudinaryCloudName === 'string'
+            ? existingSettings.cloudinaryCloudName
+            : '',
+        cloudinaryUploadPreset:
+          typeof existingSettings.cloudinaryUploadPreset === 'string'
+            ? existingSettings.cloudinaryUploadPreset
+            : '',
+        cloudinaryFolder:
+          typeof existingSettings.cloudinaryFolder === 'string' && existingSettings.cloudinaryFolder.trim()
+            ? existingSettings.cloudinaryFolder.trim()
+            : 'stoklintas-master',
         orgId: ORG_ID,
         updatedBy: uid,
         updatedAt: serverTimestamp(),

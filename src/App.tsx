@@ -46,6 +46,7 @@ import {
   type OfflineQueuedOp,
 } from './lib/offlineStore';
 import { applyPendingOpsToSnapshot } from './lib/offlineOptimistic';
+import { setActiveCloudinaryConfig } from './lib/photoCache';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { LoginScreen } from './components/LoginScreen';
 import { InventoryView } from './components/InventoryView';
@@ -83,6 +84,9 @@ const EMPTY_SNAPSHOT: AppSnapshot = {
   periodLabel: "19 NOV - 11 DES '26",
   allowInsufficientStockTransfer: false,
   hasCustomMasterDeletePassword: false,
+  cloudinaryCloudName: '',
+  cloudinaryUploadPreset: '',
+  cloudinaryFolder: 'stoklintas-master',
   locations: [],
   items: [],
   stockLevels: [],
@@ -305,6 +309,18 @@ export default function App() {
     () => applyPendingOpsToSnapshot(snapshot, pendingOps, profile),
     [snapshot, pendingOps, profile]
   );
+
+  useEffect(() => {
+    setActiveCloudinaryConfig({
+      cloudName: displaySnapshot.cloudinaryCloudName ?? '',
+      uploadPreset: displaySnapshot.cloudinaryUploadPreset ?? '',
+      folder: displaySnapshot.cloudinaryFolder ?? 'stoklintas-master',
+    });
+  }, [
+    displaySnapshot.cloudinaryCloudName,
+    displaySnapshot.cloudinaryUploadPreset,
+    displaySnapshot.cloudinaryFolder,
+  ]);
 
   const ledgerByKey = useMemo(() => {
     const map = new Map<string, StockLedger>();
@@ -707,6 +723,9 @@ export default function App() {
               periodLabel={displaySnapshot.periodLabel}
               allowInsufficientStockTransfer={Boolean(displaySnapshot.allowInsufficientStockTransfer)}
               hasCustomMasterDeletePassword={Boolean(displaySnapshot.hasCustomMasterDeletePassword)}
+              cloudinaryCloudName={displaySnapshot.cloudinaryCloudName ?? ''}
+              cloudinaryUploadPreset={displaySnapshot.cloudinaryUploadPreset ?? ''}
+              cloudinaryFolder={displaySnapshot.cloudinaryFolder ?? 'stoklintas-master'}
               profile={profile}
               onToggleInsufficientStock={async (next) => {
                 const res = await mutateOrQueue({

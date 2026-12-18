@@ -155,12 +155,17 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'periodLabel', 'allowInsufficientStockTransfer', 'seeded',
-          'hasCustomMasterDeletePassword', 'orgId', 'updatedBy', 'updatedAt'
+          'hasCustomMasterDeletePassword',
+          'cloudinaryCloudName', 'cloudinaryUploadPreset', 'cloudinaryFolder',
+          'orgId', 'updatedBy', 'updatedAt'
         ])
         && data.periodLabel is string && data.periodLabel.size() >= 1 && data.periodLabel.size() <= 60
         && data.allowInsufficientStockTransfer is bool
         && data.seeded is bool
         && data.hasCustomMasterDeletePassword is bool
+        && (!('cloudinaryCloudName' in data) || (data.cloudinaryCloudName is string && data.cloudinaryCloudName.size() <= 80 && data.cloudinaryCloudName.matches('^[a-zA-Z0-9_\\-]*$')))
+        && (!('cloudinaryUploadPreset' in data) || (data.cloudinaryUploadPreset is string && data.cloudinaryUploadPreset.size() <= 100 && data.cloudinaryUploadPreset.matches('^[a-zA-Z0-9_\\-]*$')))
+        && (!('cloudinaryFolder' in data) || (data.cloudinaryFolder is string && data.cloudinaryFolder.size() <= 80 && data.cloudinaryFolder.matches('^[a-zA-Z0-9_/\\-]*$')))
         && data.orgId is string && data.orgId == 'stoklintas-main'
         && isValidId(data.updatedBy) && data.updatedBy == request.auth.uid
         && data.updatedAt is timestamp;
@@ -486,7 +491,9 @@ service cloud.firestore {
         && isCentralAdmin()
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'periodLabel', 'allowInsufficientStockTransfer', 'seeded',
-          'hasCustomMasterDeletePassword', 'updatedBy', 'updatedAt'
+          'hasCustomMasterDeletePassword',
+          'cloudinaryCloudName', 'cloudinaryUploadPreset', 'cloudinaryFolder',
+          'updatedBy', 'updatedAt'
         ]);
 
       allow delete: if false;
@@ -755,7 +762,14 @@ service cloud.firestore {
         && isActiveOrgMember();
 
       allow update: if false;
-      allow delete: if isVerifiedUser() && isValidId(photoId) && isCentralAdmin();
+      allow delete: if isVerifiedUser()
+        && isValidId(photoId)
+        && existing().orgId == 'stoklintas-main'
+        && (
+          isCentralAdmin() ||
+          isBranchAdmin() ||
+          (isActiveOrgMember() && existing().uploadedBy == request.auth.uid)
+        );
     }
 
     // =========================================================================

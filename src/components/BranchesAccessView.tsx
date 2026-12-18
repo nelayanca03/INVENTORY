@@ -1,8 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
   Check,
+  Cloud,
+  ImageUp,
   KeyRound,
   Layers,
   Lock,
@@ -28,6 +30,7 @@ import {
   mutateOrQueue,
   sendAuthenticatedMutation,
 } from '../lib/apiClient';
+import { testCloudinaryUploadConfig } from '../lib/photoCache';
 
 interface BranchesAccessViewProps {
   locations: LocationDoc[];
@@ -36,6 +39,9 @@ interface BranchesAccessViewProps {
   periodLabel: string;
   allowInsufficientStockTransfer: boolean;
   hasCustomMasterDeletePassword: boolean;
+  cloudinaryCloudName: string;
+  cloudinaryUploadPreset: string;
+  cloudinaryFolder: string;
   profile: UserProfile;
   onToggleInsufficientStock: (next: boolean) => Promise<void>;
   onNotify: (message: string) => void;
@@ -48,13 +54,16 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
   periodLabel,
   allowInsufficientStockTransfer,
   hasCustomMasterDeletePassword,
+  cloudinaryCloudName,
+  cloudinaryUploadPreset,
+  cloudinaryFolder,
   profile,
   onToggleInsufficientStock,
   onNotify,
 }) => {
   const isCentral = profile.role === 'central_admin';
 
-  // Period label editor, transfer policy toggle & master delete password editor
+  // Period label editor, transfer policy toggle, master delete password & Cloudinary photo storage
   const [periodInput, setPeriodInput] = useState(periodLabel);
   const [savingPeriod, setSavingPeriod] = useState(false);
   const [savingTransferPolicy, setSavingTransferPolicy] = useState(false);
@@ -63,6 +72,20 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
   const [confirmMasterDeletePw, setConfirmMasterDeletePw] = useState('');
   const [savingMasterPw, setSavingMasterPw] = useState(false);
   const [masterPwError, setMasterPwError] = useState<string | null>(null);
+
+  const isCloudinaryActive = Boolean(cloudinaryCloudName && cloudinaryUploadPreset);
+  const [showCloudinaryForm, setShowCloudinaryForm] = useState(false);
+  const [cloudNameInput, setCloudNameInput] = useState(cloudinaryCloudName);
+  const [uploadPresetInput, setUploadPresetInput] = useState(cloudinaryUploadPreset);
+  const [cloudFolderInput, setCloudFolderInput] = useState(cloudinaryFolder || 'stoklintas-master');
+  const [savingCloudinary, setSavingCloudinary] = useState(false);
+  const [cloudinaryError, setCloudinaryError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setCloudNameInput(cloudinaryCloudName);
+    setUploadPresetInput(cloudinaryUploadPreset);
+    setCloudFolderInput(cloudinaryFolder || 'stoklintas-master');
+  }, [cloudinaryCloudName, cloudinaryUploadPreset, cloudinaryFolder]);
 
   // Add Location form
   const [showAddLoc, setShowAddLoc] = useState(false);
@@ -171,6 +194,63 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
       setMasterPwError(formatErrorMessage(err, 'Gagal mereset password hapus Master Data.'));
     } finally {
       setSavingMasterPw(false);
+    }
+  };
+
+  const handleSaveCloudinary = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCloudinaryError(null);
+    const cleanCloud = cloudNameInput.trim();
+    const cleanPreset = uploadPresetInput.trim();
+    const cleanFolder = cloudFolderInput.trim() || 'stoklintas-master';
+
+    if (!cleanCloud || !cleanPreset) {
+      setCloudinaryError('Cloud Name dan Unsigned Upload Preset wajib diisi.');
+      return;
+    }
+
+    setSavingCloudinary(true);
+    try {
+      await testCloudinaryUploadConfig({
+        cloudName: cleanCloud,
+        uploadPreset: cleanPreset,
+        folder: cleanFolder,
+      });
+      await sendAuthenticatedMutation({
+        method: 'PATCH',
+        endpoint: '/api/settings/cloudinary',
+        body: {
+          cloudName: cleanCloud,
+          uploadPreset: cleanPreset,
+          folder: cleanFolder,
+        },
+      });
+      setShowCloudinaryForm(false);
+      onNotify(
+        `Cloudinary Free (${cleanCloud}) terhubung! Semua foto Master baru dari seluruh cabang akan otomatis tersimpan di Cloudinary.`
+      );
+    } catch (err) {
+      setCloudinaryError(formatErrorMessage(err, 'Gagal menghubungkan ke Cloudinary.'));
+    } finally {
+      setSavingCloudinary(false);
+    }
+  };
+
+  const handleDisconnectCloudinary = async () => {
+    setCloudinaryError(null);
+    setSavingCloudinary(true);
+    try {
+      await sendAuthenticatedMutation({
+        method: 'PATCH',
+        endpoint: '/api/settings/cloudinary',
+        body: { clear: true },
+      });
+      setShowCloudinaryForm(false);
+      onNotify('Cloudinary diputuskan — unggah foto Master kembali menggunakan Firestore Spark gratis.');
+    } catch (err) {
+      setCloudinaryError(formatErrorMessage(err, 'Gagal memutuskan konfigurasi Cloudinary.'));
+    } finally {
+      setSavingCloudinary(false);
     }
   };
 
@@ -527,6 +607,157 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                       className="px-3.5 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50 cursor-pointer"
                     >
                       {savingMasterPw ? 'Menyimpan...' : 'Simpan Password Hapus'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
+          </section>
+
+          <section className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-600 shrink-0">
+                  <Cloud className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-sm font-semibold text-slate-900">
+                      Penyimpanan Foto Master (Cloudinary Free)
+                    </h2>
+                    <span
+                      className={`text-[11px] font-semibold ${
+                        isCloudinaryActive ? 'text-emerald-700' : 'text-slate-500'
+                      }`}
+                    >
+                      ·{' '}
+                      {isCloudinaryActive
+                        ? `Aktif (${cloudinaryCloudName})`
+                        : 'Belum Diatur (Pakai Firestore Spark)'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Simpan ribuan foto barang secara gratis di CDN Cloudinary (tanpa kartu kredit),
+                    sehingga Firestore hanya menyimpan link URL dan kuota baca harian tetap lega.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setCloudinaryError(null);
+                  setShowCloudinaryForm((v) => !v);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer"
+              >
+                <ImageUp className="w-3.5 h-3.5 text-blue-600" />
+                {showCloudinaryForm
+                  ? 'Tutup Pengaturan'
+                  : isCloudinaryActive
+                    ? 'Ubah Konfigurasi'
+                    : 'Hubungkan Cloudinary Free'}
+              </button>
+            </div>
+
+            {showCloudinaryForm && (
+              <form
+                onSubmit={handleSaveCloudinary}
+                className="pt-4 border-t border-slate-100 space-y-3.5"
+              >
+                <div className="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-3 text-xs text-slate-600 space-y-1">
+                  <p className="font-semibold text-slate-800">
+                    Cara mendapatkan Cloud Name &amp; Unsigned Upload Preset (100% Gratis, tanpa API Key):
+                  </p>
+                  <ol className="list-decimal list-inside space-y-0.5 text-[11px] leading-relaxed">
+                    <li>
+                      Daftar gratis di <span className="font-semibold text-slate-800">cloudinary.com</span> (tanpa kartu kredit), lalu salin <span className="font-semibold text-slate-800">Cloud Name</span> di Dashboard.
+                    </li>
+                    <li>
+                      Buka <span className="font-semibold text-slate-800">Settings → Upload → Upload presets → Add upload preset</span>.
+                    </li>
+                    <li>
+                      Ubah <span className="font-semibold text-slate-800">Signing Mode</span> menjadi <span className="font-semibold text-blue-700">Unsigned</span>, klik Save, lalu salin nama preset-nya di bawah ini.
+                    </li>
+                  </ol>
+                </div>
+
+                {cloudinaryError && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-800">
+                    {cloudinaryError}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Cloud Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={80}
+                      value={cloudNameInput}
+                      onChange={(e) => setCloudNameInput(e.target.value)}
+                      placeholder="contoh: dkx9a2bcd"
+                      className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Unsigned Upload Preset *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={100}
+                      value={uploadPresetInput}
+                      onChange={(e) => setUploadPresetInput(e.target.value)}
+                      placeholder="contoh: stoklintas_unsigned"
+                      className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Folder Penyimpanan (Opsional)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={cloudFolderInput}
+                      onChange={(e) => setCloudFolderInput(e.target.value)}
+                      placeholder="stoklintas-master"
+                      className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div>
+                    {isCloudinaryActive && (
+                      <button
+                        type="button"
+                        disabled={savingCloudinary}
+                        onClick={() => void handleDisconnectCloudinary()}
+                        className="text-xs font-medium text-red-700 hover:underline disabled:opacity-50 cursor-pointer"
+                      >
+                        Putuskan Cloudinary (Kembali ke Firestore Spark)
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowCloudinaryForm(false)}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingCloudinary}
+                      className="px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg disabled:opacity-50 cursor-pointer"
+                    >
+                      {savingCloudinary ? 'Menguji & Menyimpan...' : 'Tes Koneksi & Simpan'}
                     </button>
                   </div>
                 </div>

@@ -166,6 +166,9 @@ export interface AppSnapshot {
   periodLabel: string;
   allowInsufficientStockTransfer?: boolean;
   hasCustomMasterDeletePassword?: boolean;
+  cloudinaryCloudName?: string;
+  cloudinaryUploadPreset?: string;
+  cloudinaryFolder?: string;
   currentUser?: UserProfile;
   locations: LocationDoc[];
   items: InventoryItem[];

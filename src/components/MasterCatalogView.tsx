@@ -201,7 +201,7 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
     setUploadingCode(targetCode);
     setUploadError(null);
     try {
-      const { queuedOffline } = await uploadSharedPhoto(file, {
+      const { queuedOffline, engine } = await uploadSharedPhoto(file, {
         kodeStok: targetCode,
         attachToItem: true,
       });
@@ -209,7 +209,9 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
       onPhotoUpdated(
         queuedOffline
           ? `Foto ${targetCode} disimpan lokal & akan otomatis tersinkron ke semua lokasi saat online.`
-          : `Foto master "${targetItem?.name || targetCode}" (${targetCode}) diperbarui dan langsung tampil di semua lokasi.`
+          : engine === 'cloudinary'
+            ? `Foto master "${targetItem?.name || targetCode}" (${targetCode}) tersimpan di Cloudinary CDN dan langsung tampil di semua lokasi.`
+            : `Foto master "${targetItem?.name || targetCode}" (${targetCode}) diperbarui dan langsung tampil di semua lokasi.`
       );
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Gagal mengunggah foto barang.');

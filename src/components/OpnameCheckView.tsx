@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
+  Clock,
   CloudOff,
   Filter,
   History,
@@ -279,6 +280,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
   // Grid filter & pagination state (15 per page = 3 x 5)
   const [scopeFilter, setScopeFilter] = useState<'location' | 'all_master' | 'checked'>('location');
+  const [onlyUnchecked, setOnlyUnchecked] = useState(false);
   const [onlyPrevStock, setOnlyPrevStock] = useState(false);
   const [onlySelisih, setOnlySelisih] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -415,7 +417,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   // Reset pagination to page 1 on filter/search/location change
   useEffect(() => {
     setCurrentPage(1);
-  }, [scopeFilter, onlyPrevStock, onlySelisih, searchQuery, effectiveLocationId]);
+  }, [scopeFilter, onlyUnchecked, onlyPrevStock, onlySelisih, searchQuery, effectiveLocationId]);
 
   const getFisikAwal = (kodeStok: string): number => {
     const existing = tallies[kodeStok];
@@ -484,7 +486,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     if (!guardActiveEdit(kodeStok)) return false;
 
     const cleanAmount = Math.round(amount);
-    if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) return false;
+    if (!Number.isFinite(cleanAmount) || cleanAmount < 0) return false;
 
     const rawSpot = cardSpotInput[kodeStok] ?? effectiveActiveSection;
     const spot = (rawSpot || '').trim().slice(0, 60);
@@ -508,6 +510,30 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
         });
       }
     };
+
+    // Explicit 0 input marks an unchecked (null) item as checked with 0,
+    // or records a 0 check step for an already-checked item without changing its total.
+    if (cleanAmount === 0) {
+      const before = currentTotal ?? 0;
+      ensureEditStarted(before);
+      setTallies((prev) => {
+        const cur = prev[kodeStok] || { fisikAwal: awal, steps: [] };
+        return {
+          ...prev,
+          [kodeStok]: {
+            fisikAwal: cur.fisikAwal,
+            steps: [
+              ...cur.steps,
+              { id: makeStepId(), delta: 0, spot, ts: Date.now() },
+            ],
+          },
+        };
+      });
+
+      setLastActionBanner(null);
+      setError(null);
+      return true;
+    }
 
     if (mode === 'add') {
       const before = currentTotal ?? 0;
@@ -591,8 +617,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     if (!guardActiveEdit(kodeStok)) return;
     const raw = (cardQtyInput[kodeStok] ?? '').trim();
     const parsed = /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : NaN;
-    if (!Number.isInteger(parsed) || parsed <= 0 || parsed > SCHEMA_LIMITS.maxQty) {
-      setError('Masukkan jumlah bilangan bulat minimal 1 terlebih dahulu.');
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > SCHEMA_LIMITS.maxQty) {
+      setError('Masukkan jumlah bilangan bulat minimal 0 terlebih dahulu.');
       return;
     }
     const applied = applyStep(kodeStok, mode, parsed);
@@ -737,6 +763,12 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     return locationItems;
   }, [scopeFilter, checkedCodes, itemByCode, uniqueItems, locationItems]);
 
+  const isUncheckedItem = (kodeStok: string): boolean => !tallies[kodeStok];
+
+  // Keep an item visible under "Belum Dicek" while the user is mid-edit before clicking Simpan
+  const matchesUncheckedFilter = (kodeStok: string): boolean =>
+    !tallies[kodeStok] || Boolean(activeEdit && activeEdit.kodeStok === kodeStok && !activeEdit.prevTally);
+
   const hasPrevStockForItem = (kodeStok: string): boolean => {
     const existing = tallies[kodeStok];
     if (existing) return existing.fisikAwal > 0;
@@ -754,6 +786,16 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     return sumSteps(entry.steps) !== entry.fisikAwal;
   };
 
+  const uncheckedBaseItems = useMemo(
+    () => (scopeFilter === 'all_master' ? uniqueItems : locationItems),
+    [scopeFilter, uniqueItems, locationItems]
+  );
+
+  const uncheckedCount = useMemo(
+    () => uncheckedBaseItems.filter((it) => isUncheckedItem(it.kodeStok)).length,
+    [uncheckedBaseItems, tallies]
+  );
+
   const prevStockCount = useMemo(
     () => baseScopeItems.filter((it) => hasPrevStockForItem(it.kodeStok)).length,
     [baseScopeItems, tallies, savedEntryByCode, effectiveLocationId, ledgerByKey]
@@ -766,11 +808,12 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
   // Search works across ALL master items so searching any item immediately surfaces it,
   // prioritizing exact Kode Stok matches and items already stocked at this location,
-  // while respecting active "Ada Stok Sebelumnya" and "Masih Selisih" filters.
+  // while respecting active "Belum Dicek", "Ada Stok Sebelumnya", and "Masih Selisih" filters.
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const applyStockFilters = (list: InventoryItem[]) =>
       list.filter((it) => {
+        if (onlyUnchecked && !matchesUncheckedFilter(it.kodeStok)) return false;
         if (onlyPrevStock && !hasPrevStockForItem(it.kodeStok)) return false;
         if (onlySelisih && !hasSelisihForItem(it.kodeStok)) return false;
         return true;
@@ -809,8 +852,10 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     return applyStockFilters(baseScopeItems);
   }, [
     scopeFilter,
+    onlyUnchecked,
     onlyPrevStock,
     onlySelisih,
+    activeEdit,
     checkedCodes,
     itemByCode,
     uniqueItems,
@@ -940,6 +985,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     setCompletedSummary(null);
     setSearchQuery('');
     setScopeFilter('location');
+    setOnlyUnchecked(false);
     setOnlyPrevStock(false);
     setOnlySelisih(false);
     setActiveEdit(null);
@@ -1937,7 +1983,10 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setScopeFilter('checked')}
+                  onClick={() => {
+                    setScopeFilter('checked');
+                    setOnlyUnchecked(false);
+                  }}
                   className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     scopeFilter === 'checked'
                       ? 'bg-blue-600 text-white'
@@ -1947,6 +1996,34 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                   Sudah Dicek ({checkedCodes.length})
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !onlyUnchecked;
+                  setOnlyUnchecked(next);
+                  if (next) {
+                    setOnlySelisih(false);
+                    if (scopeFilter === 'checked') setScopeFilter('location');
+                  }
+                }}
+                aria-pressed={onlyUnchecked}
+                title="Tampilkan item yang belum diinput sama sekali (kosong/null). Item yang diinput 0 dianggap sudah dicek."
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  onlyUnchecked
+                    ? 'bg-indigo-50 border-indigo-300 text-indigo-900'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Clock
+                  className={`w-3.5 h-3.5 ${
+                    onlyUnchecked ? 'text-indigo-600' : 'text-slate-400'
+                  }`}
+                />
+                <span>
+                  Belum Dicek (<span className="font-mono">{uncheckedCount}</span>)
+                </span>
+              </button>
 
               <button
                 type="button"
@@ -1964,7 +2041,11 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
 
               <button
                 type="button"
-                onClick={() => setOnlySelisih((v) => !v)}
+                onClick={() => {
+                  const next = !onlySelisih;
+                  setOnlySelisih(next);
+                  if (next) setOnlyUnchecked(false);
+                }}
                 aria-pressed={onlySelisih}
                 className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   onlySelisih
@@ -1992,10 +2073,11 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                 </span>
               </button>
 
-              {(onlyPrevStock || onlySelisih) && (
+              {(onlyUnchecked || onlyPrevStock || onlySelisih) && (
                 <button
                   type="button"
                   onClick={() => {
+                    setOnlyUnchecked(false);
                     setOnlyPrevStock(false);
                     setOnlySelisih(false);
                   }}
@@ -2047,25 +2129,30 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
               <p className="text-sm font-medium text-slate-900">
                 {searchQuery.trim()
                   ? `Barang "${searchQuery.trim()}" tidak ditemukan pada filter aktif.`
-                  : onlySelisih
-                    ? 'Tidak ada barang yang masih selisih saat ini.'
-                    : onlyPrevStock
-                      ? 'Belum ada barang dengan stok sebelumnya (> 0) pada pilihan ini.'
-                      : 'Tidak ada barang yang ditampilkan untuk filter ini.'}
+                  : onlyUnchecked
+                    ? 'Semua barang pada cakupan ini sudah dicek.'
+                    : onlySelisih
+                      ? 'Tidak ada barang yang masih selisih saat ini.'
+                      : onlyPrevStock
+                        ? 'Belum ada barang dengan stok sebelumnya (> 0) pada pilihan ini.'
+                        : 'Tidak ada barang yang ditampilkan untuk filter ini.'}
               </p>
               <p className="text-xs text-slate-500">
-                {onlySelisih
-                  ? 'Semua barang yang sudah dicek sesuai dengan Stok Awal, atau belum ada hasil cek yang memiliki selisih.'
-                  : searchQuery.trim()
-                    ? 'Periksa kembali Kode Stok/nama barang atau matikan filter aktif untuk mencari di seluruh katalog.'
-                    : 'Nonaktifkan filter aktif atau pilih tab "Semua Master" untuk melihat seluruh barang.'}
+                {onlyUnchecked
+                  ? 'Tidak ada lagi item yang belum diinput (null). Item yang diinput 0 tercatat di tab "Sudah Dicek".'
+                  : onlySelisih
+                    ? 'Semua barang yang sudah dicek sesuai dengan Stok Awal, atau belum ada hasil cek yang memiliki selisih.'
+                    : searchQuery.trim()
+                      ? 'Periksa kembali Kode Stok/nama barang atau matikan filter aktif untuk mencari di seluruh katalog.'
+                      : 'Nonaktifkan filter aktif atau pilih tab "Semua Master" untuk melihat seluruh barang.'}
               </p>
-              {(searchQuery.trim() || onlyPrevStock || onlySelisih) && (
+              {(searchQuery.trim() || onlyUnchecked || onlyPrevStock || onlySelisih) && (
                 <div className="pt-2 flex flex-wrap items-center justify-center gap-2">
-                  {(onlyPrevStock || onlySelisih) && (
+                  {(onlyUnchecked || onlyPrevStock || onlySelisih) && (
                     <button
                       type="button"
                       onClick={() => {
+                        setOnlyUnchecked(false);
                         setOnlyPrevStock(false);
                         setOnlySelisih(false);
                       }}
@@ -2140,7 +2227,11 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                               ? `Selisih ${selisih > 0 ? `+${selisih.toLocaleString('id-ID')}` : selisih.toLocaleString('id-ID')}`
                               : `Sesuai · ${tally.steps.length}×`}
                           </span>
-                        ) : null}
+                        ) : (
+                          <span className="text-[11px] font-medium text-slate-200/90 whitespace-nowrap">
+                            Belum Dicek
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -2170,7 +2261,13 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                         </div>
                         <div className="px-1.5">
                           <div className="text-[11px] text-blue-700 font-medium">Hasil Cek</div>
-                          <div className="font-mono tabular-nums text-sm font-bold text-blue-700">
+                          <div
+                            className={`font-mono tabular-nums text-sm ${
+                              totalCek !== null
+                                ? 'font-bold text-blue-700'
+                                : 'font-normal text-slate-400'
+                            }`}
+                          >
                             {totalCek !== null ? totalCek.toLocaleString('id-ID') : '—'}
                           </div>
                         </div>
@@ -2292,7 +2389,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                           placeholder={
                             isLockedByOther && activeEdit
                               ? `Simpan ${activeEdit.kodeStok} dulu...`
-                              : 'Jumlah...'
+                              : 'Jumlah (0+)...'
                           }
                           className="flex-1 min-w-0 px-2.5 py-2 text-xs font-mono tabular-nums border border-slate-200 rounded-md focus:outline-none focus:border-blue-600 read-only:bg-slate-50"
                         />
