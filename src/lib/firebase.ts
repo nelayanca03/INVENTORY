@@ -4,7 +4,11 @@ import { Timestamp, doc, getDocFromServer, getFirestore } from 'firebase/firesto
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const ORG_ID = 'stoklintas-main' as const;
-export const BOOTSTRAP_ADMIN_EMAIL = 'nelayanca03@gmail.com';
+export const BOOTSTRAP_ADMIN_EMAIL = String(
+  import.meta.env.VITE_BOOTSTRAP_ADMIN_EMAIL ?? ''
+)
+  .trim()
+  .toLowerCase();
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);

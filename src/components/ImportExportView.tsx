@@ -350,7 +350,7 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".xlsx,.xls,.csv"
+              accept=".xlsx,.csv"
               onChange={(e) => void handleFileSelected(e.target.files?.[0])}
               className="hidden"
             />

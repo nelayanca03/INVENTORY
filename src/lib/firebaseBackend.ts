@@ -413,7 +413,8 @@ export async function ensureUserProfile(fbUser: FirebaseUser): Promise<UserProfi
   const displayName = (fbUser.displayName || email.split('@')[0] || 'Pengguna')
     .trim()
     .slice(0, 100);
-  const isBootstrapped = email === BOOTSTRAP_ADMIN_EMAIL.toLowerCase();
+  const isBootstrapped =
+    Boolean(BOOTSTRAP_ADMIN_EMAIL) && email === BOOTSTRAP_ADMIN_EMAIL.toLowerCase();
 
   const userRef = doc(db, 'users', uid);
   const privateRef = doc(db, 'users', uid, 'private', 'info');

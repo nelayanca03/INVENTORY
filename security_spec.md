@@ -15,7 +15,7 @@
 
 1. **Privilege Escalation on Signup**: Regular user creates `/users/{ownUid}` with `role: 'central_admin'` or non-empty `allowedLocationIds: ['loc-1']`.
 2. **Self-Role Upgrade on Update**: Branch staff updates `/users/{ownUid}` changing `role` to `'branch_admin'` or appending `'loc-2'` to `allowedLocationIds`.
-3. **Bootstrapped Admin Email Spoof**: User with `email: 'nelayanca03@gmail.com'` and `email_verified: false` attempts to read `/users` or write `/locations/loc-9`.
+3. **Unverified Admin Spoof**: User with `email: 'admin@example.com'` and `email_verified: false` attempts to read `/users` or write `/locations/loc-9`.
 4. **PII Cross-User Scrape**: Branch staff attempts `get` on `/users/{otherUid}/private/info` or `list` on `/users`.
 5. **Shadow / Ghost Field Injection**: Admin or staff writes `/items/STO1901` with extra undeclared key `isVerified: true`.
 6. **Unauthorized Cross-Branch Stock Tampering**: Staff assigned only to `loc-1` updates `/stock_levels/STO1901__loc-2` with `lastTransferId: ''`.

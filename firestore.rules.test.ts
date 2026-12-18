@@ -63,7 +63,7 @@ export const DIRTY_DOZEN_TESTS: AdversarialTestCase[] = [
   {
     id: 'DD-03',
     name: 'Bootstrapped Admin Email Spoof (email_verified: false)',
-    actor: { uid: 'spoof_admin', email: 'nelayanca03@gmail.com', email_verified: false },
+    actor: { uid: 'spoof_admin', email: 'admin@example.com', email_verified: false },
     operation: 'list',
     path: '/users',
     expectedResult: 'PERMISSION_DENIED',
@@ -87,7 +87,7 @@ export const DIRTY_DOZEN_TESTS: AdversarialTestCase[] = [
     name: 'Shadow / Ghost Field Injection on InventoryItem',
     actor: {
       uid: 'admin_1',
-      email: 'nelayanca03@gmail.com',
+      email: 'admin@example.com',
       email_verified: true,
       role: 'central_admin',
     },
@@ -157,7 +157,7 @@ export const DIRTY_DOZEN_TESTS: AdversarialTestCase[] = [
     name: 'Orphaned Stock Ledger Creation (missing item parent)',
     actor: {
       uid: 'admin_1',
-      email: 'nelayanca03@gmail.com',
+      email: 'admin@example.com',
       email_verified: true,
       role: 'central_admin',
     },
@@ -222,7 +222,7 @@ export const DIRTY_DOZEN_TESTS: AdversarialTestCase[] = [
     name: 'Immutable Audit Log Tampering (update StockMutation)',
     actor: {
       uid: 'admin_1',
-      email: 'nelayanca03@gmail.com',
+      email: 'admin@example.com',
       email_verified: true,
       role: 'central_admin',
     },
@@ -250,7 +250,7 @@ export const DIRTY_DOZEN_TESTS: AdversarialTestCase[] = [
     name: 'Resource Exhaustion / ID Poisoning',
     actor: {
       uid: 'admin_1',
-      email: 'nelayanca03@gmail.com',
+      email: 'admin@example.com',
       email_verified: true,
       role: 'central_admin',
     },
