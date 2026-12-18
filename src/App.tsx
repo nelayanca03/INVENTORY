@@ -124,6 +124,7 @@ export default function App() {
   const [deleteModal, setDeleteModal] = useState<{
     targetItem?: InventoryItem | null;
     defaultLocationId?: string;
+    defaultScope?: 'locations' | 'all';
   } | null>(null);
 
   if (fatalError) {
@@ -576,7 +577,7 @@ export default function App() {
           </div>
         )}
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-20 sm:pb-12 max-w-[1440px] w-full mx-auto">
           {effectiveActiveTab === 'inventory' && (
             <InventoryView
               items={displaySnapshot.items}
@@ -593,6 +594,13 @@ export default function App() {
               onOpenTransfer={(item) => setTransferModalCode(item.kodeStok)}
               onOpnameSaved={(msg) => void handleMutationDone(msg)}
               onOpenDeleteData={(locId) => setDeleteModal({ defaultLocationId: locId })}
+              onOpenDeleteItem={(item, locId) =>
+                setDeleteModal({
+                  targetItem: item,
+                  defaultLocationId: locId,
+                  defaultScope: 'locations',
+                })
+              }
               onOpenOpnameView={(locationId, checkDate) => {
                 setOpnamePreset({ locationId, checkDate });
                 setActiveTab('opname');
@@ -630,7 +638,9 @@ export default function App() {
               onOpenTransfer={(item) => setTransferModalCode(item.kodeStok)}
               onPhotoUpdated={(msg) => void handleMutationDone(msg)}
               onOpenDeleteData={() => setDeleteModal({})}
-              onOpenDeleteItem={(item) => setDeleteModal({ targetItem: item })}
+              onOpenDeleteItem={(item) =>
+                setDeleteModal({ targetItem: item, defaultScope: 'all' })
+              }
               onOpenImportMaster={() => {
                 if (!isCentralAdmin) return;
                 setImportTargetPreset('master');
@@ -789,6 +799,10 @@ export default function App() {
           }}
           onAdjustStock={(item, locId) => setAdjustModal({ item, locationId: locId })}
           onTransferItem={(item) => setTransferModalCode(item.kodeStok)}
+          onDeleteItem={(item) => {
+            setDetailKodeStok(null);
+            setDeleteModal({ targetItem: item, defaultScope: 'all' });
+          }}
         />
       )}
 
@@ -796,12 +810,17 @@ export default function App() {
         <DeleteDataModal
           targetItem={deleteModal.targetItem}
           defaultLocationId={deleteModal.defaultLocationId}
+          defaultScope={deleteModal.defaultScope}
           locations={displaySnapshot.locations}
           items={displaySnapshot.items}
           stockLevels={displaySnapshot.stockLevels}
           opnameSessions={displaySnapshot.opnameSessions || []}
           hasCustomMasterDeletePassword={Boolean(displaySnapshot.hasCustomMasterDeletePassword)}
           profile={profile}
+          onOpenPasswordSettings={() => {
+            setDeleteModal(null);
+            setActiveTab('branches');
+          }}
           onClose={() => setDeleteModal(null)}
           onDeleted={(msg) => void handleMutationDone(msg)}
         />

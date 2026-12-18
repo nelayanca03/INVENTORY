@@ -283,7 +283,7 @@ export const DateRangePicker: React.FC<DateRangePickerProps> = ({
 
       {open && (
         <div
-          className={`absolute z-50 mt-2 w-[304px] bg-white border border-slate-200 rounded-xl shadow-lg p-3.5 select-none ${
+          className={`absolute z-50 mt-2 w-[304px] max-w-[calc(100vw-2rem)] bg-white border border-slate-200 rounded-xl shadow-lg p-3.5 select-none ${
             align === 'right' ? 'right-0' : 'left-0'
           }`}
         >

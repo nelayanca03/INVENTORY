@@ -271,9 +271,9 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
         </button>
       </div>
 
-      <div className="bg-white border border-slate-200 rounded-xl p-4">
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-[1fr_auto_auto_auto_auto_auto] gap-3">
-          <div className="relative">
+      <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="relative flex-1 max-w-lg">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="search"
@@ -284,11 +284,43 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
             />
           </div>
 
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => exportMutationsReport(filtered, locationById, 'xlsx')}
+              disabled={filtered.length === 0}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Excel
+            </button>
+            <button
+              type="button"
+              onClick={() => exportMutationsReport(filtered, locationById, 'csv')}
+              disabled={filtered.length === 0}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            >
+              CSV
+            </button>
+            {canClear && mutations.length > 0 && (
+              <button
+                type="button"
+                onClick={openClearModal}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Hapus Semua
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2.5 border-t border-slate-100">
           <select
             value={locationFilter}
             onChange={(e) => setLocationFilter(e.target.value)}
             aria-label="Filter lokasi"
-            className="px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700"
+            className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700"
           >
             <option value="all">Semua Lokasi</option>
             {locations.map((loc) => (
@@ -302,7 +334,7 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
             value={typeFilter}
             onChange={(e) => setTypeFilter(e.target.value as 'all' | MutationType)}
             aria-label="Filter jenis mutasi"
-            className="px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700"
+            className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700"
           >
             <option value="all">Semua Jenis Mutasi</option>
             {(Object.keys(MUTATION_TYPE_LABELS) as MutationType[]).map((t) => (
@@ -316,7 +348,7 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
             value={sourceFilter}
             onChange={(e) => setSourceFilter(e.target.value as 'all' | 'offline' | 'online')}
             aria-label="Filter sumber input"
-            className={`px-3 py-2 text-xs font-medium border rounded-lg ${
+            className={`w-full px-3 py-2 text-xs font-medium border rounded-lg ${
               sourceFilter === 'offline'
                 ? 'bg-amber-50 border-amber-300 text-amber-900'
                 : 'bg-white border-slate-200 text-slate-700'
@@ -333,38 +365,8 @@ export const MutationsView: React.FC<MutationsViewProps> = ({
             allowClear
             placeholder="Semua Tanggal"
             align="right"
-            className="min-w-[200px]"
+            className="w-full"
           />
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => exportMutationsReport(filtered, locationById, 'xlsx')}
-              disabled={filtered.length === 0}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50 whitespace-nowrap"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Excel
-            </button>
-            <button
-              type="button"
-              onClick={() => exportMutationsReport(filtered, locationById, 'csv')}
-              disabled={filtered.length === 0}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg disabled:opacity-50 whitespace-nowrap"
-            >
-              CSV
-            </button>
-            {canClear && mutations.length > 0 && (
-              <button
-                type="button"
-                onClick={openClearModal}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg transition-colors whitespace-nowrap"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Hapus Semua
-              </button>
-            )}
-          </div>
         </div>
       </div>
 

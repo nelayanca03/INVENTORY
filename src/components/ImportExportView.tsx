@@ -288,8 +288,8 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
           </div>
 
           {importTarget === 'location' ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="min-w-0">
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
                   Lokasi Tujuan Import
                 </label>
@@ -307,15 +307,15 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
                 </select>
               </div>
 
-              <div>
+              <div className="min-w-0">
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
                   Mode Penerapan Opname Qty
                 </label>
-                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
                   <button
                     type="button"
                     onClick={() => setImportMode('set')}
-                    className={`px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                       importMode === 'set'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -326,7 +326,7 @@ export const ImportExportView: React.FC<ImportExportViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setImportMode('add')}
-                    className={`px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                       importMode === 'add'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'

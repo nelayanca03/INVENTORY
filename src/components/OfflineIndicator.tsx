@@ -24,7 +24,7 @@ export const OfflineIndicator: React.FC<OfflineIndicatorProps> = ({
   return (
     <div
       role="status"
-      className="fixed bottom-4 right-4 z-40 rounded-xl border border-amber-300 bg-amber-50 text-xs font-medium text-amber-950 shadow-md max-w-md overflow-hidden"
+      className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-4 z-40 rounded-xl border border-amber-300 bg-amber-50 text-xs font-medium text-amber-950 shadow-md sm:max-w-md overflow-hidden"
     >
       <div className="flex items-center gap-3 px-4 py-2.5">
         {isOffline ? (

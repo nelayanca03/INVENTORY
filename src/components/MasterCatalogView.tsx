@@ -256,7 +256,7 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
             <button
               type="button"
               onClick={onOpenImportMaster}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5 text-blue-600" />
               Import Master
@@ -266,21 +266,13 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
             <button
               type="button"
               onClick={onOpenDeleteData}
-              title="Memerlukan verifikasi password untuk menghapus data Master"
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg transition-colors whitespace-nowrap"
+              title="Hapus data massal per lokasi atau seluruh Master (wajib password)"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
             >
               <Lock className="w-3.5 h-3.5" />
-              Hapus Data
+              Hapus Massal
             </button>
           )}
-          <button
-            type="button"
-            onClick={onOpenNewItem}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" />
-            Tambah Master Barang
-          </button>
         </div>
       </div>
 
@@ -646,36 +638,31 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
                             <div className="inline-flex items-center gap-1">
                               <button
                                 type="button"
-                                onClick={() => triggerPhotoUpload(row.item.kodeStok)}
-                                disabled={isUploading}
-                                className="px-2 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50 rounded-md transition-colors"
-                              >
-                                {row.hasPhoto ? 'Ganti Foto' : '+ Foto'}
-                              </button>
-                              <button
-                                type="button"
                                 onClick={() => onOpenEditItem(row.item)}
-                                className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors cursor-pointer"
                                 title="Ubah data barang"
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
+                                Ubah
                               </button>
                               <button
                                 type="button"
                                 onClick={() => onOpenTransfer(row.item)}
-                                className="p-1.5 text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded-md transition-colors"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-50 rounded-md transition-colors cursor-pointer"
                                 title="Transfer antar lokasi"
                               >
                                 <ArrowLeftRight className="w-3.5 h-3.5" />
+                                Transfer
                               </button>
                               {profile.role !== 'branch_staff' && (
                                 <button
                                   type="button"
                                   onClick={() => onOpenDeleteItem(row.item)}
-                                  className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors"
-                                  title="Hapus dari lokasi tertentu atau Master (wajib password)"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 rounded-md transition-colors cursor-pointer"
+                                  title="Hapus barang ini dari Master atau lokasi tertentu (wajib password)"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
+                                  Hapus
                                 </button>
                               )}
                             </div>
@@ -764,12 +751,42 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
                         ))}
                       </div>
 
-                      <div className="mt-3 pt-3 border-t border-slate-100 flex items-center justify-between">
+                      <div className="mt-3 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
                         <span className="text-xs font-medium text-slate-500">Total Semua Lokasi</span>
                         <span className="font-mono tabular-nums text-base font-bold text-blue-700">
                           {row.totalStock.toLocaleString('id-ID')} {row.item.unit}
                         </span>
                       </div>
+                    </div>
+
+                    <div className="px-4 py-2.5 bg-slate-50/70 border-t border-slate-100 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onOpenEditItem(row.item)}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        Ubah
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenTransfer(row.item)}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <ArrowLeftRight className="w-3.5 h-3.5" />
+                        Transfer
+                      </button>
+                      {profile.role !== 'branch_staff' && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenDeleteItem(row.item)}
+                          title="Hapus barang ini dari Master atau lokasi tertentu (wajib password)"
+                          className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Hapus
+                        </button>
+                      )}
                     </div>
                   </article>
                 );
@@ -792,12 +809,12 @@ export const MasterCatalogView: React.FC<MasterCatalogViewProps> = ({
               </div>
 
               {totalPages > 1 && (
-                <div className="flex items-center gap-1 self-start sm:self-auto">
+                <div className="flex flex-wrap items-center gap-1 self-start sm:self-auto">
                   <button
                     type="button"
                     disabled={safePage <= 1}
                     onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <ChevronLeft className="w-3.5 h-3.5" />
                     Sebelumnya

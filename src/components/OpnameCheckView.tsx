@@ -2008,7 +2008,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
             </div>
 
             {filteredItems.length > 0 && (
-              <div className="flex items-center gap-3 text-xs text-slate-600 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-xs text-slate-600 shrink-0">
                 <span>
                   Halaman{' '}
                   <span className="font-mono font-semibold text-slate-900">{safePage}</span> /{' '}
@@ -2548,8 +2548,19 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       {/* FINISH OPNAME REVIEW & CONFIRMATION MODAL                           */}
       {/* =================================================================== */}
       {showFinishModal && selectedLocation && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-2xl overflow-hidden flex flex-col max-h-[88vh]">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 sm:p-4"
+          onClick={() => {
+            if (!saving) setShowFinishModal(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Konfirmasi Opname Selesai"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden flex flex-col max-h-[88vh]"
+          >
             <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
               <div>
                 <h3 className="text-base font-bold text-slate-900">

@@ -153,9 +153,9 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       ) : null}
 
       {/* Toolbar */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row gap-3 justify-between items-stretch md:items-center">
-        <div className="flex flex-1 flex-col sm:flex-row gap-2.5">
-          <div className="relative flex-1 max-w-md">
+      <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+        <div className="flex flex-col lg:flex-row gap-3 lg:items-center justify-between">
+          <div className="relative flex-1 max-w-lg">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="search"
@@ -166,11 +166,36 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
             />
           </div>
 
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <span className="text-xs font-mono tabular-nums text-slate-500 mr-1">
+              {filtered.length} transfer · {totalMovedQty.toLocaleString('id-ID')} unit
+            </span>
+            <button
+              type="button"
+              onClick={() => exportTransfersReport(filtered, locationById, 'xlsx')}
+              disabled={filtered.length === 0}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export Excel
+            </button>
+            <button
+              type="button"
+              onClick={onOpenNewTransfer}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 whitespace-nowrap cursor-pointer"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5" />
+              Transfer Antar Lokasi
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-2.5 border-t border-slate-100">
           <select
             value={locationFilter}
             onChange={(e) => setLocationFilter(e.target.value)}
             aria-label="Filter lokasi transfer"
-            className="px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700"
+            className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700"
           >
             <option value="all">Semua Lokasi</option>
             {locations.map((loc) => (
@@ -185,7 +210,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
               value={sourceFilter}
               onChange={(e) => setSourceFilter(e.target.value as 'all' | 'offline' | 'online')}
               aria-label="Filter sumber input transfer"
-              className={`px-3 py-2 text-xs font-medium border rounded-lg ${
+              className={`w-full px-3 py-2 text-xs font-medium border rounded-lg ${
                 sourceFilter === 'offline'
                   ? 'bg-amber-50 border-amber-300 text-amber-900'
                   : 'bg-white border-slate-200 text-slate-700'
@@ -202,31 +227,8 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
             onChange={setDateRange}
             allowClear
             placeholder="Semua Tanggal"
-            className="sm:w-52"
+            className="w-full"
           />
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          <span className="text-xs font-mono tabular-nums text-slate-500 hidden sm:inline mr-2">
-            {filtered.length} transfer · {totalMovedQty.toLocaleString('id-ID')} unit
-          </span>
-          <button
-            type="button"
-            onClick={() => exportTransfersReport(filtered, locationById, 'xlsx')}
-            disabled={filtered.length === 0}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
-          >
-            <Download className="w-3.5 h-3.5" />
-            Export Excel
-          </button>
-          <button
-            type="button"
-            onClick={onOpenNewTransfer}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 whitespace-nowrap"
-          >
-            <ArrowLeftRight className="w-3.5 h-3.5" />
-            Transfer Antar Lokasi
-          </button>
         </div>
       </div>
 
