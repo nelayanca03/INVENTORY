@@ -17,7 +17,9 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn()
+        && ('email_verified' in request.auth.token)
+        && request.auth.token.email_verified == true;
     }
 
     function isOwner(userId) {
@@ -45,7 +47,9 @@ service cloud.firestore {
     }
 
     function isBootstrappedAdmin() {
-      return isVerifiedUser() && request.auth.token.admin == true;
+      return isVerifiedUser()
+        && ('admin' in request.auth.token)
+        && request.auth.token.admin == true;
     }
 
     // =========================================================================
