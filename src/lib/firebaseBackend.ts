@@ -503,9 +503,15 @@ export async function ensureUserProfile(fbUser: FirebaseUser): Promise<UserProfi
 
 async function ensureOrgBootstrap(adminUid: string): Promise<void> {
   const settingsRef = doc(db, 'settings', 'main');
+  let settingsSnap;
   try {
-    const settingsSnap = await getDoc(settingsRef);
-    if (!settingsSnap.exists()) {
+    settingsSnap = await getDoc(settingsRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'settings/main');
+  }
+
+  if (!settingsSnap.exists()) {
+    try {
       await setDoc(settingsRef, {
         periodLabel: DEFAULT_PERIOD_LABEL,
         allowInsufficientStockTransfer: false,
@@ -515,9 +521,9 @@ async function ensureOrgBootstrap(adminUid: string): Promise<void> {
         updatedBy: adminUid,
         updatedAt: serverTimestamp(),
       });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'settings/main');
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, 'settings/main');
   }
 
   try {

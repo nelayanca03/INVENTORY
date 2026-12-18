@@ -46,45 +46,54 @@ service cloud.firestore {
       return (val is int || val is float) && val >= 0 && val <= maxVal;
     }
 
-    function isBootstrappedAdmin() {
-      return isVerifiedUser()
-        && ('admin' in request.auth.token)
-        && request.auth.token.admin == true;
-    }
-
     // =========================================================================
     // Relational RBAC Helpers (Single Request-Constant Lookup on users/{uid})
     // =========================================================================
 
-    function userDocPath() {
-      return /databases/$(database)/documents/users/$(request.auth.uid);
-    }
-
     function hasUserProfile() {
-      return isVerifiedUser() && exists(userDocPath());
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
     }
 
     function userProfile() {
-      return get(userDocPath()).data;
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isProfileActive(profile) {
+      return !('active' in profile) || profile.active == true;
+    }
+
+    function isProfileInOrg(profile) {
+      return !('orgId' in profile) || profile.orgId == 'stoklintas-main';
     }
 
     function isCentralAdmin() {
-      return isBootstrappedAdmin() || (hasUserProfile() && userProfile().role == 'central_admin' && userProfile().active == true);
+      return hasUserProfile()
+        && ('role' in userProfile())
+        && userProfile().role == 'central_admin'
+        && isProfileActive(userProfile());
     }
 
     function isBranchAdmin() {
-      return hasUserProfile() && userProfile().role == 'branch_admin' && userProfile().active == true;
+      return hasUserProfile()
+        && ('role' in userProfile())
+        && userProfile().role == 'branch_admin'
+        && isProfileActive(userProfile());
     }
 
     function isActiveOrgMember() {
-      return isBootstrappedAdmin() || (hasUserProfile() && userProfile().orgId == 'stoklintas-main' && userProfile().active == true);
+      return isCentralAdmin() || (
+        hasUserProfile()
+        && isProfileInOrg(userProfile())
+        && isProfileActive(userProfile())
+      );
     }
 
     function canManageBranch(locationId) {
       return isCentralAdmin() || (
         isActiveOrgMember() && (
-          userProfile().branchId == locationId ||
-          (userProfile().allowedLocationIds is list && locationId in userProfile().allowedLocationIds)
+          (('branchId' in userProfile()) && userProfile().branchId == locationId) ||
+          (('allowedLocationIds' in userProfile()) && userProfile().allowedLocationIds is list && locationId in userProfile().allowedLocationIds)
         )
       );
     }
@@ -430,7 +439,6 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
-          (isOwner(userId) && isBootstrappedAdmin() && incoming().role == 'central_admin' && incoming().active == true) ||
           (isOwner(userId) && incoming().role == 'branch_staff' && incoming().branchId == '' && incoming().allowedLocationIds.size() == 0 && incoming().active == true) ||
           isCentralAdmin()
         );
@@ -438,12 +446,12 @@ service cloud.firestore {
       allow update: if isVerifiedUser()
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
-        && incoming().uid == existing().uid
-        && incoming().orgId == existing().orgId
-        && incoming().createdAt == existing().createdAt
+        && (!('uid' in existing()) || incoming().uid == existing().uid)
+        && (!('orgId' in existing()) || incoming().orgId == existing().orgId)
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time
         && (
-          (isCentralAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'branchId', 'allowedLocationIds', 'active', 'updatedAt'])) ||
+          (isCentralAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'branchId', 'allowedLocationIds', 'active', 'orgId', 'updatedAt'])) ||
           (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
         );
 
@@ -476,7 +484,11 @@ service cloud.firestore {
     // =========================================================================
 
     match /settings/{settingId} {
-      allow get: if isVerifiedUser() && isValidId(settingId) && settingId == 'main' && (resource == null || existing().orgId == 'stoklintas-main') && isActiveOrgMember();
+      allow get: if isVerifiedUser()
+        && isValidId(settingId)
+        && settingId == 'main'
+        && (resource == null || !('orgId' in existing()) || existing().orgId == 'stoklintas-main')
+        && isActiveOrgMember();
       allow list: if false;
 
       allow create: if isVerifiedUser()
@@ -490,14 +502,14 @@ service cloud.firestore {
         && isValidId(settingId)
         && settingId == 'main'
         && isValidAppSettings(incoming())
-        && incoming().orgId == existing().orgId
+        && (!('orgId' in existing()) || incoming().orgId == existing().orgId)
         && incoming().updatedAt == request.time
         && isCentralAdmin()
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'periodLabel', 'allowInsufficientStockTransfer', 'seeded',
           'hasCustomMasterDeletePassword',
           'cloudinaryCloudName', 'cloudinaryUploadPreset', 'cloudinaryFolder',
-          'updatedBy', 'updatedAt'
+          'orgId', 'updatedBy', 'updatedAt'
         ]);
 
       allow delete: if false;
