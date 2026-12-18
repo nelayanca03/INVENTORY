@@ -565,8 +565,10 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().orgId == existing().orgId
         && incoming().updatedAt == request.time
-        && isCentralAdmin()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'city', 'address', 'sections', 'active', 'updatedAt']);
+        && (
+          (isCentralAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'city', 'address', 'sections', 'active', 'updatedAt'])) ||
+          (isBranchAdmin() && canManageBranch(locationId) && incoming().diff(existing()).affectedKeys().hasOnly(['sections', 'updatedAt']))
+        );
 
       allow delete: if isVerifiedUser() && isValidId(locationId) && isCentralAdmin();
     }

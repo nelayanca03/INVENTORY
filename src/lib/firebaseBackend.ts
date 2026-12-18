@@ -1367,8 +1367,22 @@ export async function handleFirebaseMutation(
 
   const patchLocMatch = method === 'PATCH' ? /^\/api\/locations\/([^/]+)$/.exec(cleanPath) : null;
   if (patchLocMatch) {
-    if (!isAdmin) throw new Error('Hanya Admin Pusat yang dapat mengubah lokasi.');
     const locId = decodeURIComponent(patchLocMatch[1]);
+    const isSectionsOnlyPatch =
+      body.sections !== undefined &&
+      body.active === undefined &&
+      body.name === undefined &&
+      body.city === undefined &&
+      body.address === undefined;
+    const canBranchEditSections =
+      profile.role === 'branch_admin' &&
+      isSectionsOnlyPatch &&
+      canUserAccessLocation(profile, locId);
+
+    if (!isAdmin && !canBranchEditSections) {
+      throw new Error('Hanya Admin Pusat atau Admin Cabang terkait yang dapat mengubah bagian lokasi.');
+    }
+
     const locRef = doc(db, 'locations', locId);
     const snap = await getDoc(locRef).catch((err) =>
       handleFirestoreError(err, OperationType.GET, `locations/${locId}`)
@@ -1376,12 +1390,14 @@ export async function handleFirebaseMutation(
     if (!snap.exists()) throw new Error('Lokasi tidak ditemukan.');
 
     const patch: Record<string, unknown> = { updatedAt: serverTimestamp() };
-    if (typeof body.active === 'boolean') patch.active = body.active;
-    if (typeof body.name === 'string' && body.name.trim().length >= 2) {
-      patch.name = body.name.trim().slice(0, 100);
+    if (isAdmin) {
+      if (typeof body.active === 'boolean') patch.active = body.active;
+      if (typeof body.name === 'string' && body.name.trim().length >= 2) {
+        patch.name = body.name.trim().slice(0, 100);
+      }
+      if (typeof body.city === 'string') patch.city = body.city.trim().slice(0, 80);
+      if (typeof body.address === 'string') patch.address = body.address.trim().slice(0, 250);
     }
-    if (typeof body.city === 'string') patch.city = body.city.trim().slice(0, 80);
-    if (typeof body.address === 'string') patch.address = body.address.trim().slice(0, 250);
     if (body.sections !== undefined) patch.sections = sanitizeLocationSections(body.sections);
 
     try {

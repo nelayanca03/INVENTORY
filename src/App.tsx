@@ -768,6 +768,7 @@ export default function App() {
           locations={displaySnapshot.locations}
           defaultLocationId={adjustModal.locationId}
           ledgerByKey={ledgerByKey}
+          mutations={displaySnapshot.mutations}
           profile={profile}
           onClose={() => setAdjustModal(null)}
           onSaved={(msg) => void handleMutationDone(msg)}

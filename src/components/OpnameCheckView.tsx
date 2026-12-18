@@ -27,6 +27,7 @@ import {
   SCHEMA_LIMITS,
   canUserAccessLocation,
   formatSyncDelay,
+  sanitizeLocationSections,
   type InventoryItem,
   type LocationDoc,
   type OpnameLogAction,
@@ -89,7 +90,41 @@ interface CompletedSummary {
   completedAt: string;
 }
 
+interface PendingSectionStep {
+  kodeStok: string;
+  mode: 'add' | 'subtract';
+  amount: number;
+}
+
 const PAGE_SIZE = 15; // 3 columns x 5 rows = 15 item photo cards per page
+const QUICK_SECTION_PRESETS = [
+  'Lantai 1',
+  'Lantai 2',
+  'Lantai 3',
+  'Lantai 4',
+  'Gudang',
+  'Dapur',
+  'Bar',
+];
+
+function summarizeSectionTotals(
+  steps: TallyStep[]
+): { section: string; qty: number; stepCount: number }[] {
+  const map = new Map<string, { qty: number; stepCount: number }>();
+  for (const s of steps) {
+    const label = (s.spot || '').trim();
+    if (!label || label === 'Tersimpan' || label === 'Fisik awal') continue;
+    const prev = map.get(label) || { qty: 0, stepCount: 0 };
+    prev.qty += s.delta;
+    prev.stepCount += 1;
+    map.set(label, prev);
+  }
+  return Array.from(map.entries()).map(([section, data]) => ({
+    section,
+    qty: data.qty,
+    stepCount: data.stepCount,
+  }));
+}
 
 function makeStepId(): string {
   return `st_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -291,6 +326,20 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
   const [cardQtyInput, setCardQtyInput] = useState<Record<string, string>>({});
   const [cardSpotInput, setCardSpotInput] = useState<Record<string, string>>({});
   const [expandedSpotCard, setExpandedSpotCard] = useState<string | null>(null);
+  const [pendingSectionStep, setPendingSectionStep] = useState<PendingSectionStep | null>(null);
+
+  // Inline location section/floor editor in Opname active location bar
+  const [editingLocSections, setEditingLocSections] = useState(false);
+  const [locSectionList, setLocSectionList] = useState<string[]>([]);
+  const [locSectionDraft, setLocSectionDraft] = useState('');
+  const [savingLocSections, setSavingLocSections] = useState(false);
+
+  const canEditLocationSections =
+    Boolean(selectedLocation) &&
+    (isAdmin ||
+      (profile.role === 'branch_admin' &&
+        Boolean(effectiveLocationId) &&
+        canUserAccessLocation(profile, effectiveLocationId)));
 
   const effectiveActiveSection =
     activeSection && locationSections.includes(activeSection) ? activeSection : '';
@@ -361,6 +410,8 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     setLastActionBanner(null);
     setShowFinishModal(false);
     setActiveEdit(null);
+    setPendingSectionStep(null);
+    setEditingLocSections(false);
     setApplyToLiveStock(checkDate >= getTodayIso());
 
     if (!effectiveLocationId) {
@@ -477,8 +528,41 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     }
   };
 
+  const handleSaveInlineSections = async () => {
+    if (!selectedLocation || !canEditLocationSections || savingLocSections) return;
+    setSavingLocSections(true);
+    setError(null);
+    try {
+      const pendingParts = locSectionDraft
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const finalSections = sanitizeLocationSections([...locSectionList, ...pendingParts]);
+      await mutateOrQueue({
+        method: 'PATCH',
+        endpoint: `/api/locations/${encodeURIComponent(selectedLocation.id)}`,
+        body: { sections: finalSections },
+        label: `Perbarui bagian lokasi ${selectedLocation.code}`,
+      });
+      setEditingLocSections(false);
+      setLocSectionDraft('');
+      setLastActionBanner(
+        `Daftar bagian untuk ${selectedLocation.name} berhasil disimpan (${finalSections.length} bagian).`
+      );
+    } catch (err) {
+      setError(formatErrorMessage(err, 'Gagal menyimpan bagian lokasi.'));
+    } finally {
+      setSavingLocSections(false);
+    }
+  };
+
   // Stage + or - adjustment on an item (locked to this item until saved)
-  const applyStep = (kodeStok: string, mode: 'add' | 'subtract', amount: number): boolean => {
+  const applyStep = (
+    kodeStok: string,
+    mode: 'add' | 'subtract',
+    amount: number,
+    overrideSpot?: string
+  ): boolean => {
     if (!effectiveLocationId) {
       setError('Pilih lokasi pengecekan terlebih dahulu sebelum mengubah stok.');
       return false;
@@ -488,10 +572,13 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     const cleanAmount = Math.round(amount);
     if (!Number.isFinite(cleanAmount) || cleanAmount < 0) return false;
 
-    const rawSpot = cardSpotInput[kodeStok] ?? effectiveActiveSection;
+    const rawSpot =
+      overrideSpot !== undefined ? overrideSpot : cardSpotInput[kodeStok] ?? effectiveActiveSection;
     const spot = (rawSpot || '').trim().slice(0, 60);
     if (locationSections.length > 0 && !spot) {
-      setError('Pilih bagian yang mau diinput terlebih dahulu pada kartu barang ini.');
+      // Instead of blocking with an error, open the inline Bagian / Lantai selector right on this card
+      setPendingSectionStep({ kodeStok, mode, amount: cleanAmount });
+      setError(null);
       return false;
     }
 
@@ -623,6 +710,17 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     }
     const applied = applyStep(kodeStok, mode, parsed);
     if (applied) {
+      setPendingSectionStep(null);
+      setCardQtyInput((prev) => ({ ...prev, [kodeStok]: '' }));
+    }
+  };
+
+  const handleConfirmPendingSectionStep = (sectionName: string) => {
+    if (!pendingSectionStep) return;
+    const { kodeStok, mode, amount } = pendingSectionStep;
+    const applied = applyStep(kodeStok, mode, amount, sectionName);
+    setPendingSectionStep(null);
+    if (applied) {
       setCardQtyInput((prev) => ({ ...prev, [kodeStok]: '' }));
     }
   };
@@ -660,6 +758,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
       }
 
       setActiveEdit(null);
+      setPendingSectionStep(null);
       setError(null);
       setCardQtyInput((prev) => ({ ...prev, [kodeStok]: '' }));
 
@@ -691,6 +790,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
     });
     setCardQtyInput((prev) => ({ ...prev, [kodeStok]: '' }));
     setActiveEdit(null);
+    setPendingSectionStep(null);
     setError(null);
   };
 
@@ -1718,45 +1818,208 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
               </div>
             </div>
 
-            {locationSections.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 mr-1">
-                  <Layers className="w-3.5 h-3.5 text-blue-600" />
-                  Bagian Lokasi ({locationSections.length}):
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setActiveSection('')}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
-                    !effectiveActiveSection
-                      ? 'bg-slate-900 border-slate-900 text-white'
-                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-                  }`}
-                >
-                  Pilih per Barang
-                </button>
-                {locationSections.map((sec) => {
-                  const isDefault = effectiveActiveSection === sec;
-                  return (
+            {/* Location Sections / Floors Bar + Quick Inline Manager */}
+            {(locationSections.length > 0 || canEditLocationSections) && (
+              <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 mr-1">
+                    <Layers className="w-3.5 h-3.5 text-blue-600" />
+                    Bagian / Lantai ({locationSections.length}):
+                  </span>
+                  {locationSections.length > 0 ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setActiveSection('')}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                          !effectiveActiveSection
+                            ? 'bg-slate-900 border-slate-900 text-white'
+                            : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        Pilih saat Input (+/-)
+                      </button>
+                      {locationSections.map((sec) => {
+                        const isDefault = effectiveActiveSection === sec;
+                        return (
+                          <button
+                            key={sec}
+                            type="button"
+                            onClick={() => setActiveSection(isDefault ? '' : sec)}
+                            className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                              isDefault
+                                ? 'bg-blue-600 border-blue-600 text-white'
+                                : 'bg-white border-slate-200 text-slate-700 hover:border-blue-400 hover:text-blue-700'
+                            }`}
+                          >
+                            {sec}
+                          </button>
+                        );
+                      })}
+                    </>
+                  ) : (
+                    <span className="text-xs text-slate-500">
+                      Belum ada bagian/lantai di lokasi ini.
+                    </span>
+                  )}
+
+                  {canEditLocationSections && (
                     <button
-                      key={sec}
                       type="button"
-                      onClick={() => setActiveSection(isDefault ? '' : sec)}
-                      className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
-                        isDefault
-                          ? 'bg-blue-600 border-blue-600 text-white'
+                      onClick={() => {
+                        if (editingLocSections) {
+                          setEditingLocSections(false);
+                          setLocSectionDraft('');
+                        } else {
+                          setLocSectionList([...locationSections]);
+                          setLocSectionDraft('');
+                          setEditingLocSections(true);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer ml-auto ${
+                        editingLocSections
+                          ? 'bg-blue-50 border-blue-300 text-blue-800'
                           : 'bg-white border-slate-200 text-slate-700 hover:border-blue-400 hover:text-blue-700'
                       }`}
                     >
-                      {sec}
+                      <Plus className="w-3.5 h-3.5" />
+                      {locationSections.length > 0 ? 'Kelola Bagian' : 'Tambah Bagian / Lantai'}
                     </button>
-                  );
-                })}
-                <span className="text-[11px] text-slate-500 ml-auto">
-                  {effectiveActiveSection
-                    ? `Bagian default aktif: ${effectiveActiveSection} (tetap bisa diganti di tiap barang)`
-                    : 'Pilih bagian langsung pada kartu barang yang akan diinput'}
-                </span>
+                  )}
+                </div>
+
+                {locationSections.length > 0 && !editingLocSections && (
+                  <p className="text-[11px] text-slate-500">
+                    {effectiveActiveSection
+                      ? `Default aktif: ${effectiveActiveSection} — setiap Tambah/Kurang langsung masuk ke ${effectiveActiveSection} (bisa diganti di tiap barang).`
+                      : 'Saat Anda klik Tambah atau Kurang pada barang, pilihan bagian/lantai akan langsung muncul di kartu barang.'}
+                  </p>
+                )}
+
+                {canEditLocationSections && editingLocSections && selectedLocation && (
+                  <div className="rounded-lg border border-blue-200 bg-blue-50/40 p-3.5 space-y-2.5">
+                    <div className="text-xs font-semibold text-slate-800">
+                      Tambah / Atur Bagian &amp; Lantai untuk {selectedLocation.code} —{' '}
+                      {selectedLocation.name}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-slate-500">Tambah cepat:</span>
+                      {QUICK_SECTION_PRESETS.map((preset) => {
+                        const alreadyAdded = locSectionList.some(
+                          (s) => s.toLowerCase() === preset.toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            disabled={alreadyAdded}
+                            onClick={() =>
+                              setLocSectionList((prev) =>
+                                sanitizeLocationSections([...prev, preset])
+                              )
+                            }
+                            className="px-2 py-0.5 text-[11px] font-medium rounded border border-slate-200 bg-white text-slate-700 hover:border-blue-400 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                          >
+                            + {preset}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={locSectionDraft}
+                        onChange={(e) => setLocSectionDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const parts = locSectionDraft
+                              .split(',')
+                              .map((s) => s.trim())
+                              .filter(Boolean);
+                            if (parts.length > 0) {
+                              setLocSectionList((prev) =>
+                                sanitizeLocationSections([...prev, ...parts])
+                              );
+                              setLocSectionDraft('');
+                            }
+                          }
+                        }}
+                        maxLength={120}
+                        placeholder="Ketik nama bagian/lantai (pisahkan koma, mis. Lantai 1, Lantai 2)..."
+                        className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
+                      />
+                      <button
+                        type="button"
+                        disabled={!locSectionDraft.trim()}
+                        onClick={() => {
+                          const parts = locSectionDraft
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          if (parts.length > 0) {
+                            setLocSectionList((prev) =>
+                              sanitizeLocationSections([...prev, ...parts])
+                            );
+                            setLocSectionDraft('');
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 rounded-md disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Tambah
+                      </button>
+                    </div>
+                    {locSectionList.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {locSectionList.map((sec) => (
+                          <span
+                            key={sec}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-white text-slate-800 border border-slate-200 rounded-md"
+                          >
+                            {sec}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLocSectionList((prev) => prev.filter((item) => item !== sec))
+                              }
+                              className="text-slate-400 hover:text-red-600 cursor-pointer"
+                              aria-label={`Hapus bagian ${sec}`}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500">
+                        Belum ada bagian terdaftar. Klik tombol cepat di atas atau ketik nama
+                        bagian lalu klik Simpan Bagian.
+                      </p>
+                    )}
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={savingLocSections}
+                        onClick={() => {
+                          setEditingLocSections(false);
+                          setLocSectionDraft('');
+                        }}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md cursor-pointer"
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingLocSections}
+                        onClick={() => void handleSaveInlineSections()}
+                        className="px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md disabled:opacity-50 cursor-pointer"
+                      >
+                        {savingLocSections ? 'Menyimpan...' : 'Simpan Bagian'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -2293,7 +2556,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                         </div>
                       </div>
 
-                      {/* Bagian Picker (shown on every item card when location has configured sections) */}
+                      {/* Bagian / Lantai Quick Picker (shown on card when location has configured sections) */}
                       {locationSections.length > 0 && (() => {
                         const selectedSection =
                           cardSpotInput[item.kodeStok] !== undefined
@@ -2304,15 +2567,28 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                             <div className="flex items-center justify-between gap-1 text-[11px]">
                               <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
                                 <Layers className="w-3 h-3 text-blue-600" />
-                                Bagian yang diinput
+                                Bagian / Lantai
                               </span>
-                              <span
-                                className={`font-medium truncate ${
-                                  selectedSection ? 'text-blue-700' : 'text-amber-700'
-                                }`}
-                              >
-                                {selectedSection || 'Pilih bagian'}
-                              </span>
+                              {selectedSection ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!guardActiveEdit(item.kodeStok)) return;
+                                    setCardSpotInput((prev) => ({
+                                      ...prev,
+                                      [item.kodeStok]: '',
+                                    }));
+                                  }}
+                                  className="font-medium text-blue-700 hover:text-slate-700 truncate cursor-pointer"
+                                  title="Klik untuk melepas kunci bagian pada barang ini"
+                                >
+                                  {selectedSection} ×
+                                </button>
+                              ) : (
+                                <span className="text-slate-500 truncate">
+                                  Muncul saat Tambah/Kurang
+                                </span>
+                              )}
                             </div>
                             <div className="flex flex-wrap gap-1">
                               {locationSections.map((sec) => {
@@ -2328,9 +2604,13 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                                     type="button"
                                     onClick={() => {
                                       if (!guardActiveEdit(item.kodeStok)) return;
+                                      if (pendingSectionStep?.kodeStok === item.kodeStok) {
+                                        handleConfirmPendingSectionStep(sec);
+                                        return;
+                                      }
                                       setCardSpotInput((prev) => ({
                                         ...prev,
-                                        [item.kodeStok]: sec,
+                                        [item.kodeStok]: isSelected ? '' : sec,
                                       }));
                                       setError(null);
                                     }}
@@ -2378,6 +2658,9 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                               ...prev,
                               [item.kodeStok]: digits,
                             }));
+                            if (pendingSectionStep?.kodeStok === item.kodeStok) {
+                              setPendingSectionStep(null);
+                            }
                           }}
                           onWheel={(e) => e.currentTarget.blur()}
                           onKeyDown={(e) => {
@@ -2424,6 +2707,69 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                           Tambah
                         </button>
                       </div>
+
+                      {/* Inline Section / Floor Selector — pops open immediately when Tambah/Kurang is clicked */}
+                      {pendingSectionStep?.kodeStok === item.kodeStok && locationSections.length > 0 && (
+                        <div
+                          className={`rounded-lg border p-2.5 space-y-2 ${
+                            pendingSectionStep.mode === 'subtract'
+                              ? 'border-red-300 bg-red-50/70'
+                              : 'border-blue-300 bg-blue-50/70'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span
+                              className={`font-semibold ${
+                                pendingSectionStep.mode === 'subtract'
+                                  ? 'text-red-800'
+                                  : 'text-blue-800'
+                              }`}
+                            >
+                              Pilih bagian untuk{' '}
+                              <span className="font-mono">
+                                {pendingSectionStep.mode === 'subtract' ? '-' : '+'}
+                                {pendingSectionStep.amount.toLocaleString('id-ID')}
+                              </span>
+                              :
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setPendingSectionStep(null)}
+                              className="text-slate-500 hover:text-slate-800 font-medium cursor-pointer"
+                            >
+                              Batal
+                            </button>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {locationSections.map((sec) => {
+                              const secQty = tally
+                                ? tally.steps
+                                    .filter((s) => s.spot === sec)
+                                    .reduce((acc, s) => acc + s.delta, 0)
+                                : 0;
+                              return (
+                                <button
+                                  key={sec}
+                                  type="button"
+                                  onClick={() => handleConfirmPendingSectionStep(sec)}
+                                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md border transition-colors cursor-pointer ${
+                                    pendingSectionStep.mode === 'subtract'
+                                      ? 'bg-white border-red-200 text-red-800 hover:bg-red-600 hover:border-red-600 hover:text-white'
+                                      : 'bg-white border-blue-200 text-blue-800 hover:bg-blue-600 hover:border-blue-600 hover:text-white'
+                                  }`}
+                                >
+                                  <span>{sec}</span>
+                                  {secQty !== 0 && (
+                                    <span className="font-mono text-[10px] opacity-80">
+                                      ({secQty})
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
 
                       {/* Save / Cancel Bar for the Active Edited Item */}
                       {isEditingThis && (
@@ -2478,16 +2824,54 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                                   [item.kodeStok]: e.target.value,
                                 }))
                               }
-                              placeholder="Titik rak/area (mis. Rak A, Bar Depan)..."
+                              placeholder="Titik rak/area (mis. Lantai 1, Rak A)..."
                               className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-blue-600"
                             />
                           )}
                         </>
                       )}
 
+                      {/* Live Per-Section Summary (appears immediately after adding/subtracting stock) */}
+                      {tally && (() => {
+                        const sectionTotals = summarizeSectionTotals(tally.steps);
+                        if (sectionTotals.length === 0) return null;
+                        return (
+                          <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
+                                <Layers className="w-3 h-3 text-emerald-600" />
+                                Bagian yang Sudah Diinput
+                              </span>
+                              <span className="text-slate-500">{sectionTotals.length} bagian</span>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {sectionTotals.map((st) => (
+                                <span
+                                  key={st.section}
+                                  className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium rounded-md bg-slate-50 border border-slate-200 text-slate-800"
+                                >
+                                  <span>{st.section}</span>
+                                  <span
+                                    className={`font-mono tabular-nums font-bold ${
+                                      st.qty < 0
+                                        ? 'text-red-600'
+                                        : st.qty > 0
+                                          ? 'text-blue-700'
+                                          : 'text-slate-600'
+                                    }`}
+                                  >
+                                    {st.qty.toLocaleString('id-ID')}
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })()}
+
                       {/* Compact Breakdown Trail (click X to undo wrong input step) */}
                       {tally && tally.steps.length > 0 && (
-                        <div className="pt-1 border-t border-slate-100 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-600">
+                        <div className="pt-1.5 border-t border-slate-100 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-600">
                           {tally.steps.map((step, sIdx) => (
                             <span
                               key={step.id}
@@ -2508,7 +2892,7 @@ export const OpnameCheckView: React.FC<OpnameCheckViewProps> = ({
                               </span>
                               {step.spot && (
                                 <span
-                                  className="font-sans text-slate-500 max-w-[70px] truncate"
+                                  className="font-sans text-slate-500 max-w-[140px] truncate"
                                   title={step.spot}
                                 >
                                   ({step.spot})
