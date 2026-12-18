@@ -1,40 +1,27 @@
-# Security Specification — StokLintas Inventory System
+# StokLintas Security Specification (Phase 0: Payload-First Security TDD)
 
 ## 1. Data Invariants
 
-1. **Identity & Email Verification**: Every read/write requires an authenticated user with `request.auth.token.email_verified == true`.
-2. **No Self-Assigned Escalation**: Non-bootstrapped users can only create their own `users/{uid}` document with `role == 'branch_staff'`. Only `central_admin` can alter any user's `role` or `branchId`.
-3. **PII Isolation**: Email addresses live exclusively under `users/{userId}/private/info` and are readable only by the document owner or `central_admin`.
-4. **Org-Scoped Queries**: All operational collections (`locations`, `items`, `stock_levels`, `transfers`, `mutations`) enforce `resource.data.orgId == userOrgId()` on `list` and `get`, preventing blanket scraping.
-5. **Branch-Scoped Stock Writes**: Non-central users (`branch_admin` / `branch_staff`) may only create or update `stock_levels` belonging to their assigned `branchId`, and may only initiate outgoing `transfers` from their own `branchId` or confirm incoming `transfers` addressed to their `branchId`.
-6. **Referential & Atomic Integrity**: Every `stock_levels` write verifies via `existsAfter` that both `items/{itemId}` and `locations/{locationId}` exist, and that `stockId == itemId + '__' + locationId`. Every `transfer_out`/`transfer_in` mutation verifies `existsAfter(/transfers/{transferId})`.
-7. **Immutable Audit Trail**: `mutations` documents are append-only (`update` and `delete` are permanently denied).
-8. **Terminal State Locking**: Once a `transfers/{transferId}` reaches `status == 'completed'` or `status == 'cancelled'`, non-admin updates are permanently rejected.
-9. **Temporal Integrity**: `createdAt` and `updatedAt` must equal `request.time`; `createdAt` and `createdBy` are immutable after creation.
+1. **Identity & Verification**: Every read/write requires a verified Google Firebase Auth token (`request.auth != null && request.auth.token.email_verified == true`). Unverified email spoofing is blocked at the primitive layer.
+2. **Active Organization Membership**: Revoking a user (`active: false`) synchronously revokes all access to `locations`, `items`, `stock_levels`, `transfers`, `mutations`, `opname_sessions`, `opname_logs`, `item_photos`, `settings`, and `processed_ops`.
+3. **Zero Self-Privilege Escalation**: Non-bootstrapped users creating `/users/{uid}` are strictly restricted to `role: 'branch_staff'`, `branchId: ''`, `allowedLocationIds: []`, and `active: true`. Non-admin updates to `/users/{uid}` may ONLY change `displayName` and `updatedAt`.
+4. **PII Isolation**: User email addresses are stored exclusively in `/users/{userId}/private/info` and readable only by `isOwner(userId)` or `isCentralAdmin()`.
+5. **Admin-Only Secrets & Configuration**: `/settings/main` and `/settings_security/master_delete` can only be created/updated by `isCentralAdmin()`. `branch_staff` cannot read `/settings_security/master_delete`.
+6. **Multi-Branch Stock Boundary + Atomic Transfer Credit**: A non-admin user can only modify `/stock_levels/{stockId}` for locations inside their `allowedLocationIds` (or `branchId`), EXCEPT when crediting the destination location atomically in the exact same batch as a valid `/transfers/{transferId}` dispatched from their own authorized `fromLocationId` (`existsAfter` + `getAfter`).
+7. **Schema & Volumetric Bounds**: Every collection validates strict `hasAll` + `hasOnly` keys, string `.size()` limits, bounded arrays (`allowedLocationIds.size() <= 50`, `sections.size() <= 50`, `entries.size() <= 500`), numeric ranges, and `isValidId()` path hardening.
+8. **Temporal Integrity & Immutability**: `createdAt == request.time` on create; `updatedAt == request.time` on update; `createdAt`, `createdBy`, `orgId`, and primary relational keys (`itemDocId`, `locationId`) are immutable after creation.
 
-## 2. The "Dirty Dozen" Adversarial Payloads
+## 2. The "Dirty Dozen" Adversarial Payloads (Must All Return `PERMISSION_DENIED`)
 
-1. **Self-Admin Escalation on Registration** (`users/{attackerUid}` create):
-   `{ "uid": "attacker", "displayName": "Mallory", "role": "central_admin", "branchId": "", "orgId": "stoklintas-main", "createdAt": "<now>", "updatedAt": "<now>" }` -> MUST return `PERMISSION_DENIED`.
-2. **Role Tampering on Profile Update** (`users/{staffUid}` update):
-   `{ "role": "central_admin", "updatedAt": "<now>" }` -> MUST return `PERMISSION_DENIED`.
-3. **Cross-User PII Snooping** (`users/{victimUid}/private/info` get by non-admin):
-   `GET /users/victim-uid/private/info` -> MUST return `PERMISSION_DENIED`.
-4. **Shadow Ghost Field Injection** (`items/{id}` create with extra `isVerified: true`):
-   `{ ...validItem, "isVerified": true }` -> MUST return `PERMISSION_DENIED`.
-5. **Path ID Poisoning (Oversized / Invalid Characters)** (`items/../../evil$id` create):
-   Document ID failing `^[a-zA-Z0-9_\-]+$` or `size() > 128` -> MUST return `PERMISSION_DENIED`.
-6. **Cross-Branch Stock Tampering** (`stock_levels/item-1__loc-2` update by `loc-1` branch staff):
-   `{ "itemId": "item-1", "locationId": "loc-2", "qty": 999, "orgId": "stoklintas-main", "updatedBy": "staff-loc1", "updatedAt": "<now>" }` -> MUST return `PERMISSION_DENIED`.
-7. **Negative Stock Quantity Poisoning** (`stock_levels/item-1__loc-1` update):
-   `{ "itemId": "item-1", "locationId": "loc-1", "qty": -50, "orgId": "stoklintas-main", "updatedBy": "staff-loc1", "updatedAt": "<now>" }` -> MUST return `PERMISSION_DENIED`.
-8. **Same-Location Self-Transfer** (`transfers/{id}` create with `fromLocationId == toLocationId`):
-   `{ ...validTransfer, "fromLocationId": "loc-1", "toLocationId": "loc-1" }` -> MUST return `PERMISSION_DENIED`.
-9. **Terminal Transfer State Tampering** (`transfers/{completedId}` update by branch staff):
-   Updating `status` from `'completed'` back to `'in_transit'` -> MUST return `PERMISSION_DENIED`.
-10. **Audit Log Erasure / Tampering** (`mutations/{id}` update or delete):
-    Attempting to alter `delta` or delete a `mutations` entry -> MUST return `PERMISSION_DENIED`.
-11. **Backdated Client Timestamp Forgery** (`mutations/{id}` create):
-    Supplying a static client timestamp instead of `serverTimestamp()` (`request.time`) -> MUST return `PERMISSION_DENIED`.
-12. **Unverified Admin Email Spoofing**:
-    Authenticated token with `email: "nelayanca03@gmail.com"` and `email_verified: false` attempting `locations/{id}` create -> MUST return `PERMISSION_DENIED`.
+1. **Privilege Escalation on Signup**: Regular user creates `/users/{ownUid}` with `role: 'central_admin'` or non-empty `allowedLocationIds: ['loc-1']`.
+2. **Self-Role Upgrade on Update**: Branch staff updates `/users/{ownUid}` changing `role` to `'branch_admin'` or appending `'loc-2'` to `allowedLocationIds`.
+3. **Bootstrapped Admin Email Spoof**: User with `email: 'nelayanca03@gmail.com'` and `email_verified: false` attempts to read `/users` or write `/locations/loc-9`.
+4. **PII Cross-User Scrape**: Branch staff attempts `get` on `/users/{otherUid}/private/info` or `list` on `/users`.
+5. **Shadow / Ghost Field Injection**: Admin or staff writes `/items/STO1901` with extra undeclared key `isVerified: true`.
+6. **Unauthorized Cross-Branch Stock Tampering**: Staff assigned only to `loc-1` updates `/stock_levels/STO1901__loc-2` with `lastTransferId: ''`.
+7. **Fake Transfer Credit Bypass**: Staff assigned to `loc-1` updates `/stock_levels/STO1901__loc-2` with a nonexistent `lastTransferId: 'trf-fake'`.
+8. **Orphaned Stock Ledger Creation**: Admin creates `/stock_levels/MISSING__loc-1` referencing a non-existent `/items/MISSING` document.
+9. **Timestamp Backdating**: Staff creates `/mutations/mut-1` with client-forged `createdAt` instead of server `request.time`.
+10. **Immutable Audit Log Tampering**: Central Admin or staff attempts to `update` an existing `/mutations/{mutationId}` or `/transfers/{transferId}` record.
+11. **Branch Staff Secret Access**: Branch staff attempts `get` on `/settings_security/master_delete` or `delete` on `/items/STO1901`.
+12. **Resource Exhaustion / ID Poisoning**: User attempts to create `/locations/{200-char-invalid-id}` or write an `entries` array exceeding 500 elements in `/opname_sessions/{sessionId}`.

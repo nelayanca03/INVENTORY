@@ -17,8 +17,9 @@ export const ItemPhoto: React.FC<ItemPhotoProps> = ({
   className = 'w-12 h-12',
 }) => {
   const effectivePhotoUrl = photoUrl || getDefaultCatalogPhotoUrl(sku) || '';
+  const isAsyncRef = (url: string) => url.startsWith('local://') || url.startsWith('fbphoto://');
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(
-    effectivePhotoUrl && !effectivePhotoUrl.startsWith('local://') ? effectivePhotoUrl : null
+    effectivePhotoUrl && !isAsyncRef(effectivePhotoUrl) ? effectivePhotoUrl : null
   );
   const [failed, setFailed] = useState(false);
 
@@ -29,7 +30,7 @@ export const ItemPhoto: React.FC<ItemPhotoProps> = ({
       setResolvedSrc(null);
       return;
     }
-    if (!effectivePhotoUrl.startsWith('local://')) {
+    if (!isAsyncRef(effectivePhotoUrl)) {
       setResolvedSrc(effectivePhotoUrl);
       return;
     }

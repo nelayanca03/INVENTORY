@@ -2,7 +2,7 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Non-PII user identity and branch RBAC role profile.",
+      "description": "Non-PII user identity and multi-branch RBAC role profile.",
       "type": "object",
       "properties": {
         "uid": {
@@ -25,6 +25,13 @@
           "maxLength": 64,
           "pattern": "^[a-zA-Z0-9_\\-]*$"
         },
+        "allowedLocationIds": {
+          "type": "array",
+          "description": "List of authorized location IDs (max 50)."
+        },
+        "active": {
+          "type": "boolean"
+        },
         "orgId": {
           "type": "string",
           "enum": ["stoklintas-main"]
@@ -38,11 +45,21 @@
           "format": "date-time"
         }
       },
-      "required": ["uid", "displayName", "role", "branchId", "orgId", "createdAt", "updatedAt"]
+      "required": [
+        "uid",
+        "displayName",
+        "role",
+        "branchId",
+        "allowedLocationIds",
+        "active",
+        "orgId",
+        "createdAt",
+        "updatedAt"
+      ]
     },
     "UserPrivateInfo": {
       "title": "UserPrivateInfo",
-      "description": "Isolated PII document storing user email.",
+      "description": "Isolated PII document storing verified user email.",
       "type": "object",
       "properties": {
         "email": {
@@ -57,9 +74,83 @@
       },
       "required": ["email", "updatedAt"]
     },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Shared organization-wide inventory settings (period label, transfer policy, seed flag).",
+      "type": "object",
+      "properties": {
+        "periodLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "allowInsufficientStockTransfer": {
+          "type": "boolean"
+        },
+        "seeded": {
+          "type": "boolean"
+        },
+        "hasCustomMasterDeletePassword": {
+          "type": "boolean"
+        },
+        "orgId": {
+          "type": "string",
+          "enum": ["stoklintas-main"]
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "periodLabel",
+        "allowInsufficientStockTransfer",
+        "seeded",
+        "hasCustomMasterDeletePassword",
+        "orgId",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "MasterDeleteSecret": {
+      "title": "MasterDeleteSecret",
+      "description": "Salted SHA-256 hash for optional Master Data deletion password, restricted to admins.",
+      "type": "object",
+      "properties": {
+        "salt": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "hash": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "orgId": {
+          "type": "string",
+          "enum": ["stoklintas-main"]
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["salt", "hash", "orgId", "updatedBy", "updatedAt"]
+    },
     "Location": {
       "title": "Location",
-      "description": "Warehouse or branch location where stock is held.",
+      "description": "Warehouse or branch location where stock is held, with optional area sections.",
       "type": "object",
       "properties": {
         "code": {
@@ -80,6 +171,10 @@
         "address": {
           "type": "string",
           "maxLength": 250
+        },
+        "sections": {
+          "type": "array",
+          "description": "Optional list of area/section labels within the location (max 50)."
         },
         "active": {
           "type": "boolean"
@@ -103,14 +198,25 @@
           "format": "date-time"
         }
       },
-      "required": ["code", "name", "city", "address", "active", "orgId", "createdBy", "createdAt", "updatedAt"]
+      "required": [
+        "code",
+        "name",
+        "city",
+        "address",
+        "sections",
+        "active",
+        "orgId",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
     },
     "InventoryItem": {
       "title": "InventoryItem",
-      "description": "Master catalog item with SKU, name, unit, minimum threshold, and photo reference.",
+      "description": "Master catalog item keyed by Kode Stok with pricing, minimum threshold, and photo reference.",
       "type": "object",
       "properties": {
-        "sku": {
+        "kodeStok": {
           "type": "string",
           "minLength": 2,
           "maxLength": 40,
@@ -126,10 +232,18 @@
           "minLength": 1,
           "maxLength": 60
         },
+        "subCategory": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
         "unit": {
           "type": "string",
           "minLength": 1,
           "maxLength": 24
+        },
+        "unitPrice": {
+          "type": "number"
         },
         "minStock": {
           "type": "number"
@@ -164,18 +278,39 @@
           "format": "date-time"
         }
       },
-      "required": ["sku", "name", "category", "unit", "minStock", "description", "photoUrl", "active", "orgId", "createdBy", "createdAt", "updatedAt"]
+      "required": [
+        "kodeStok",
+        "name",
+        "category",
+        "subCategory",
+        "unit",
+        "unitPrice",
+        "minStock",
+        "description",
+        "photoUrl",
+        "active",
+        "orgId",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
     },
-    "StockLevel": {
-      "title": "StockLevel",
-      "description": "Real-time stock quantity for a specific item at a specific location.",
+    "StockLedger": {
+      "title": "StockLedger",
+      "description": "Real-time per-item per-location stock ledger tracking opening, inbound, returns, costing, and physical counts.",
       "type": "object",
       "properties": {
-        "itemId": {
+        "itemDocId": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kodeStok": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "pattern": "^[A-Z0-9\\-_.]+$"
         },
         "locationId": {
           "type": "string",
@@ -183,8 +318,19 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
-        "qty": {
-          "type": "number"
+        "awal": { "type": "number" },
+        "barangMasuk": { "type": "number" },
+        "btRetur": { "type": "number" },
+        "costingPecah": { "type": "number" },
+        "costingRusak": { "type": "number" },
+        "costingPemakaian": { "type": "number" },
+        "costingTransfer": { "type": "number" },
+        "costingLainnya": { "type": "number" },
+        "fisik": { "type": "number" },
+        "lastTransferId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
         },
         "orgId": {
           "type": "string",
@@ -201,11 +347,28 @@
           "format": "date-time"
         }
       },
-      "required": ["itemId", "locationId", "qty", "orgId", "updatedBy", "updatedAt"]
+      "required": [
+        "itemDocId",
+        "kodeStok",
+        "locationId",
+        "awal",
+        "barangMasuk",
+        "btRetur",
+        "costingPecah",
+        "costingRusak",
+        "costingPemakaian",
+        "costingTransfer",
+        "costingLainnya",
+        "fisik",
+        "lastTransferId",
+        "orgId",
+        "updatedBy",
+        "updatedAt"
+      ]
     },
     "StockTransfer": {
       "title": "StockTransfer",
-      "description": "Inter-location stock transfer shipment record with terminal state locking.",
+      "description": "Direct inter-location stock transfer record.",
       "type": "object",
       "properties": {
         "transferCode": {
@@ -214,13 +377,13 @@
           "maxLength": 40,
           "pattern": "^[A-Z0-9\\-]+$"
         },
-        "itemId": {
+        "itemDocId": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
-        "itemSku": {
+        "kodeStok": {
           "type": "string",
           "minLength": 2,
           "maxLength": 40,
@@ -243,13 +406,7 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
-        "qty": {
-          "type": "number"
-        },
-        "status": {
-          "type": "string",
-          "enum": ["in_transit", "completed", "cancelled"]
-        },
+        "qty": { "type": "number" },
         "notes": {
           "type": "string",
           "maxLength": 300
@@ -269,41 +426,33 @@
           "minLength": 1,
           "maxLength": 100
         },
-        "receivedBy": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]*$"
-        },
-        "receivedByName": {
-          "type": "string",
-          "maxLength": 100
-        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
         },
-        "updatedAt": {
+        "syncedFromOffline": { "type": "boolean" },
+        "offlineRecordedAt": {
           "type": "string",
-          "format": "date-time"
-        }
+          "maxLength": 40
+        },
+        "syncDelaySeconds": { "type": "number" }
       },
       "required": [
         "transferCode",
-        "itemId",
-        "itemSku",
+        "itemDocId",
+        "kodeStok",
         "itemName",
         "fromLocationId",
         "toLocationId",
         "qty",
-        "status",
         "notes",
         "orgId",
         "createdBy",
         "createdByName",
-        "receivedBy",
-        "receivedByName",
         "createdAt",
-        "updatedAt"
+        "syncedFromOffline",
+        "offlineRecordedAt",
+        "syncDelaySeconds"
       ]
     },
     "StockMutation": {
@@ -311,17 +460,15 @@
       "description": "Immutable stock movement audit log entry for mutation reports.",
       "type": "object",
       "properties": {
-        "itemId": {
+        "itemDocId": {
           "type": "string",
-          "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
         },
-        "itemSku": {
+        "kodeStok": {
           "type": "string",
           "minLength": 2,
-          "maxLength": 40,
-          "pattern": "^[A-Z0-9\\-_.]+$"
+          "maxLength": 60
         },
         "itemName": {
           "type": "string",
@@ -336,17 +483,22 @@
         },
         "type": {
           "type": "string",
-          "enum": ["stock_in", "stock_out", "opname", "transfer_out", "transfer_in", "import"]
+          "enum": [
+            "stock_in",
+            "bt_retur",
+            "costing_pecah",
+            "costing_rusak",
+            "costing_pemakaian",
+            "costing_lainnya",
+            "opname",
+            "transfer_out",
+            "transfer_in",
+            "import"
+          ]
         },
-        "qtyBefore": {
-          "type": "number"
-        },
-        "delta": {
-          "type": "number"
-        },
-        "qtyAfter": {
-          "type": "number"
-        },
+        "qtyBefore": { "type": "number" },
+        "delta": { "type": "number" },
+        "qtyAfter": { "type": "number" },
         "referenceCode": {
           "type": "string",
           "maxLength": 64
@@ -378,11 +530,17 @@
         "createdAt": {
           "type": "string",
           "format": "date-time"
-        }
+        },
+        "syncedFromOffline": { "type": "boolean" },
+        "offlineRecordedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "syncDelaySeconds": { "type": "number" }
       },
       "required": [
-        "itemId",
-        "itemSku",
+        "itemDocId",
+        "kodeStok",
         "itemName",
         "locationId",
         "type",
@@ -395,18 +553,206 @@
         "orgId",
         "actorId",
         "actorName",
-        "createdAt"
+        "createdAt",
+        "syncedFromOffline",
+        "offlineRecordedAt",
+        "syncDelaySeconds"
       ]
     },
-    "MetaSeedStatus": {
-      "title": "MetaSeedStatus",
-      "description": "Single-run sentinel flag for initial demo catalog seeding.",
+    "OpnameSession": {
+      "title": "OpnameSession",
+      "description": "Date-based physical stock opname session for a location.",
       "type": "object",
       "properties": {
-        "seeded": {
-          "type": "boolean"
+        "locationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
-        "seededBy": {
+        "checkDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "entries": {
+          "type": "array",
+          "description": "Bounded list of opname entries (max 500)."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "orgId": {
+          "type": "string",
+          "enum": ["stoklintas-main"]
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "locationId",
+        "checkDate",
+        "entries",
+        "notes",
+        "orgId",
+        "updatedBy",
+        "updatedByName",
+        "updatedAt"
+      ]
+    },
+    "OpnameLog": {
+      "title": "OpnameLog",
+      "description": "Step-by-step audit log recorded during stock opname checks.",
+      "type": "object",
+      "properties": {
+        "locationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "locationCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "locationName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "checkDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "kodeStok": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "pattern": "^[A-Z0-9\\-_.]+$"
+        },
+        "itemName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "action": {
+          "type": "string",
+          "enum": ["add", "subtract", "save_opname"]
+        },
+        "delta": { "type": "number" },
+        "totalBefore": { "type": "number" },
+        "totalAfter": { "type": "number" },
+        "spot": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "orgId": {
+          "type": "string",
+          "enum": ["stoklintas-main"]
+        },
+        "actorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "syncedFromOffline": { "type": "boolean" },
+        "offlineRecordedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "syncDelaySeconds": { "type": "number" }
+      },
+      "required": [
+        "locationId",
+        "locationCode",
+        "locationName",
+        "checkDate",
+        "kodeStok",
+        "itemName",
+        "action",
+        "delta",
+        "totalBefore",
+        "totalAfter",
+        "spot",
+        "notes",
+        "orgId",
+        "actorId",
+        "actorName",
+        "createdAt",
+        "syncedFromOffline",
+        "offlineRecordedAt",
+        "syncDelaySeconds"
+      ]
+    },
+    "ItemPhotoDoc": {
+      "title": "ItemPhotoDoc",
+      "description": "Shared compressed item photo document fetched on demand and cached in IndexedDB.",
+      "type": "object",
+      "properties": {
+        "kodeStok": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "dataUrl": {
+          "type": "string",
+          "minLength": 30,
+          "maxLength": 350000
+        },
+        "orgId": {
+          "type": "string",
+          "enum": ["stoklintas-main"]
+        },
+        "uploadedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["kodeStok", "dataUrl", "orgId", "uploadedBy", "createdAt"]
+    },
+    "ProcessedOfflineOp": {
+      "title": "ProcessedOfflineOp",
+      "description": "Idempotency ledger preventing duplicate replay of offline-queued mutations.",
+      "type": "object",
+      "properties": {
+        "opId": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
@@ -416,22 +762,36 @@
           "type": "string",
           "enum": ["stoklintas-main"]
         },
+        "actorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
         }
       },
-      "required": ["seeded", "seededBy", "orgId", "createdAt"]
+      "required": ["opId", "orgId", "actorId", "createdAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "User RBAC profiles scoped by userId."
+      "description": "User RBAC profiles scoped by Firebase Auth UID."
     },
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
       "description": "Isolated user PII (email), accessible only by owner or central admin."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Shared organization settings document (/settings/main)."
+    },
+    "/settings_security/{docId}": {
+      "schema": { "$ref": "#/entities/MasterDeleteSecret" },
+      "description": "Admin-restricted salted hash for Master Data deletion password."
     },
     "/locations/{locationId}": {
       "schema": { "$ref": "#/entities/Location" },
@@ -439,23 +799,35 @@
     },
     "/items/{itemId}": {
       "schema": { "$ref": "#/entities/InventoryItem" },
-      "description": "Master inventory item catalog."
+      "description": "Master inventory item catalog keyed by encoded Kode Stok."
     },
     "/stock_levels/{stockId}": {
-      "schema": { "$ref": "#/entities/StockLevel" },
-      "description": "Per-item per-location real-time stock quantities."
+      "schema": { "$ref": "#/entities/StockLedger" },
+      "description": "Per-item per-location real-time stock ledger."
     },
     "/transfers/{transferId}": {
       "schema": { "$ref": "#/entities/StockTransfer" },
-      "description": "Inter-location stock transfers and status lifecycle."
+      "description": "Direct inter-location stock transfers."
     },
     "/mutations/{mutationId}": {
       "schema": { "$ref": "#/entities/StockMutation" },
       "description": "Append-only stock mutation audit trail."
     },
-    "/meta/{docId}": {
-      "schema": { "$ref": "#/entities/MetaSeedStatus" },
-      "description": "System metadata sentinels such as one-time seed status."
+    "/opname_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/OpnameSession" },
+      "description": "Date-based physical stock opname sessions."
+    },
+    "/opname_logs/{logId}": {
+      "schema": { "$ref": "#/entities/OpnameLog" },
+      "description": "Step-by-step stock opname audit logs (Central Admin readable)."
+    },
+    "/item_photos/{photoId}": {
+      "schema": { "$ref": "#/entities/ItemPhotoDoc" },
+      "description": "Shared compressed product photos fetched on demand by ID."
+    },
+    "/processed_ops/{opId}": {
+      "schema": { "$ref": "#/entities/ProcessedOfflineOp" },
+      "description": "Idempotency sentinel records for offline sync deduplication."
     }
   }
 }

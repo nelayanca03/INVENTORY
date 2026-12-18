@@ -10,7 +10,6 @@ import {
   Plus,
   ShieldCheck,
   Trash2,
-  UserPlus,
   X,
 } from 'lucide-react';
 import {
@@ -60,7 +59,6 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
   const [savingPeriod, setSavingPeriod] = useState(false);
   const [savingTransferPolicy, setSavingTransferPolicy] = useState(false);
   const [showMasterPwForm, setShowMasterPwForm] = useState(false);
-  const [currentAdminPw, setCurrentAdminPw] = useState('');
   const [newMasterDeletePw, setNewMasterDeletePw] = useState('');
   const [confirmMasterDeletePw, setConfirmMasterDeletePw] = useState('');
   const [savingMasterPw, setSavingMasterPw] = useState(false);
@@ -83,22 +81,11 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
   const [editSectionDraft, setEditSectionDraft] = useState('');
   const [savingLocSections, setSavingLocSections] = useState(false);
 
-  // Add User Account form (Central Admin only — no location selection at creation)
-  const [showAddUser, setShowAddUser] = useState(false);
-  const [newUserId, setNewUserId] = useState('');
-  const [newDisplayName, setNewDisplayName] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [newRole, setNewRole] = useState<UserRole>('branch_staff');
-  const [savingUser, setSavingUser] = useState(false);
   const [userError, setUserError] = useState<string | null>(null);
 
   // Multi-location access editor per user (0, 1, or more locations)
   const [editingAccessUserId, setEditingAccessUserId] = useState<string | null>(null);
   const [accessDraftLocIds, setAccessDraftLocIds] = useState<string[]>([]);
-
-  // Reset password inline modal state
-  const [resetUserId, setResetUserId] = useState<string | null>(null);
-  const [resetPassword, setResetPassword] = useState('');
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
 
   // Delete location confirmation modal state
@@ -134,10 +121,6 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
   const handleSaveMasterDeletePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setMasterPwError(null);
-    if (!currentAdminPw) {
-      setMasterPwError('Masukkan password login Admin Pusat Anda untuk verifikasi.');
-      return;
-    }
     if (newMasterDeletePw.length < 6) {
       setMasterPwError('Password hapus Master Data minimal 6 karakter.');
       return;
@@ -153,11 +136,9 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
         method: 'PATCH',
         endpoint: '/api/settings/master-delete-password',
         body: {
-          currentAdminPassword: currentAdminPw,
           newPassword: newMasterDeletePw,
         },
       });
-      setCurrentAdminPw('');
       setNewMasterDeletePw('');
       setConfirmMasterDeletePw('');
       setShowMasterPwForm(false);
@@ -171,26 +152,20 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
 
   const handleClearCustomMasterDeletePassword = async () => {
     setMasterPwError(null);
-    if (!currentAdminPw) {
-      setMasterPwError('Masukkan password login Admin Pusat Anda di kolom atas untuk mereset.');
-      return;
-    }
     setSavingMasterPw(true);
     try {
       await sendAuthenticatedMutation({
         method: 'PATCH',
         endpoint: '/api/settings/master-delete-password',
         body: {
-          currentAdminPassword: currentAdminPw,
           clear: true,
         },
       });
-      setCurrentAdminPw('');
       setNewMasterDeletePw('');
       setConfirmMasterDeletePw('');
       setShowMasterPwForm(false);
       onNotify(
-        'Password khusus dihapus — penghapusan Master Data kembali menggunakan password akun masing-masing.'
+        'Password khusus dihapus — penghapusan Master Data kembali menggunakan konfirmasi kata HAPUS.'
       );
     } catch (err) {
       setMasterPwError(formatErrorMessage(err, 'Gagal mereset password hapus Master Data.'));
@@ -331,47 +306,12 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
     }
   };
 
-  const handleCreateUser = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setUserError(null);
-    setSavingUser(true);
-    try {
-      await mutateOrQueue({
-        method: 'POST',
-        endpoint: '/api/users',
-        body: {
-          id: newUserId.trim().toLowerCase(),
-          displayName: newDisplayName.trim(),
-          password: newPassword,
-          role: newRole,
-        },
-        label: `Buat akun ${newUserId}`,
-      });
-      const createdId = newUserId.trim().toLowerCase();
-      onNotify(
-        newRole === 'central_admin'
-          ? `Akun Admin Pusat "${createdId}" berhasil dibuat.`
-          : `Akun "${createdId}" berhasil dibuat (0 lokasi). Atur akses lokasi pada tabel akun di bawah.`
-      );
-      setNewUserId('');
-      setNewDisplayName('');
-      setNewPassword('');
-      setNewRole('branch_staff');
-      setShowAddUser(false);
-    } catch (err) {
-      setUserError(err instanceof Error ? err.message : 'Gagal membuat akun baru.');
-    } finally {
-      setSavingUser(false);
-    }
-  };
-
   const handleUpdateUser = async (
     targetId: string,
     patch: {
       role?: UserRole;
       allowedLocationIds?: string[];
       active?: boolean;
-      password?: string;
     }
   ) => {
     setBusyUserId(targetId);
@@ -383,11 +323,7 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
         body: patch,
         label: `Ubah akun ${targetId}`,
       });
-      onNotify(`Data akun "${targetId}" berhasil diperbarui.`);
-      if (patch.password) {
-        setResetUserId(null);
-        setResetPassword('');
-      }
+      onNotify(`Data akun berhasil diperbarui.`);
       if (patch.allowedLocationIds !== undefined) {
         setEditingAccessUserId(null);
         setAccessDraftLocIds([]);
@@ -496,12 +432,12 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                       ·{' '}
                       {hasCustomMasterDeletePassword
                         ? 'Password Khusus Aktif'
-                        : 'Menggunakan Password Login Akun'}
+                        : 'Konfirmasi Teks "HAPUS"'}
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Setiap penghapusan Master Barang atau data inventory wajib memasukkan password.
-                    Anda dapat mengatur password khusus terpisah dari password login di sini.
+                    Setiap penghapusan Master Barang atau data inventory memerlukan konfirmasi.
+                    Atur password khusus di sini sebagai perlindungan tambahan.
                   </p>
                 </div>
               </div>
@@ -532,21 +468,7 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                     {masterPwError}
                   </div>
                 )}
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Password Login Admin Pusat *
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      autoComplete="current-password"
-                      value={currentAdminPw}
-                      onChange={(e) => setCurrentAdminPw(e.target.value)}
-                      placeholder="Verifikasi password akun Anda"
-                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-                    />
-                  </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
                       Password Hapus Master Baru *
@@ -587,7 +509,7 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                         onClick={() => void handleClearCustomMasterDeletePassword()}
                         className="text-xs font-medium text-red-700 hover:underline disabled:opacity-50 cursor-pointer"
                       >
-                        Reset ke Password Login Akun
+                        Hapus Password Khusus (Kembali ke Konfirmasi HAPUS)
                       </button>
                     )}
                   </div>
@@ -1005,119 +927,25 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
         <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              Akun Pengguna &amp; Level Akses Cabang
+              Akun Pengguna &amp; Level Akses Cabang ({users.length})
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Hanya Admin Pusat yang dapat membuat akun ID &amp; password serta menetapkan cabang.
+              Anggota tim baru cukup masuk dengan akun Google di halaman login — akun otomatis
+              muncul di sini (0 lokasi) agar Admin Pusat dapat menetapkan role &amp; cabang.
             </p>
           </div>
-          {isCentral ? (
-            <button
-              type="button"
-              onClick={() => setShowAddUser((v) => !v)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap"
-            >
-              <UserPlus className="w-3.5 h-3.5" />
-              Buat Akun Baru
-            </button>
-          ) : (
-            <ShieldCheck className="w-5 h-5 text-slate-400 shrink-0" />
-          )}
+          <ShieldCheck className="w-5 h-5 text-slate-400 shrink-0" />
         </div>
-
-        {showAddUser && isCentral && (
-          <form
-            onSubmit={handleCreateUser}
-            className="p-6 bg-slate-50/70 border-b border-slate-200 space-y-4"
-          >
-            {userError && (
-              <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-800">
-                {userError}
-              </div>
-            )}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">ID Login *</label>
-                <input
-                  type="text"
-                  required
-                  value={newUserId}
-                  onChange={(e) => setNewUserId(e.target.value)}
-                  placeholder="staf_loc1"
-                  className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Nama Lengkap *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={newDisplayName}
-                  onChange={(e) => setNewDisplayName(e.target.value)}
-                  placeholder="Budi Santoso"
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Password (min. 6) *
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="••••••"
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Level Akses</label>
-                <select
-                  value={newRole}
-                  onChange={(e) => setNewRole(e.target.value as UserRole)}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
-                >
-                  <option value="branch_staff">Staf Cabang</option>
-                  <option value="branch_admin">Admin Cabang</option>
-                  <option value="central_admin">Admin Pusat</option>
-                </select>
-              </div>
-            </div>
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <p className="text-[11px] text-slate-500">
-                {newRole === 'central_admin'
-                  ? 'Admin Pusat otomatis dapat mengakses seluruh lokasi.'
-                  : 'Pemilihan lokasi tidak diperlukan saat membuat akun. Setelah akun dibuat, Admin dapat mengatur akses 0, 1, atau lebih lokasi pada daftar akun di bawah.'}
-              </p>
-              <div className="flex justify-end gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setShowAddUser(false)}
-                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg cursor-pointer"
-                >
-                  Batal
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingUser}
-                  className="px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
-                >
-                  {savingUser ? 'Membuat Akun...' : 'Simpan Akun Baru'}
-                </button>
-              </div>
-            </div>
-          </form>
-        )}
 
         {!isCentral ? (
           <div className="p-6 space-y-2 text-sm text-slate-700">
             <div className="font-semibold text-slate-900">
-              ID: <span className="font-mono">{profile.id}</span> · {profile.displayName} (
-              {ROLE_LABELS[profile.role]})
+              {profile.displayName} ({ROLE_LABELS[profile.role]})
+              {profile.email && (
+                <span className="ml-2 font-mono text-xs font-normal text-slate-500">
+                  {profile.email}
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-600">
               Akses lokasi:{' '}
@@ -1133,13 +961,12 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                     .join(', ');
                 })()}
               </strong>
-              . Penambahan akun baru atau perubahan akses lokasi hanya dapat dilakukan oleh Admin
-              Pusat.
+              . Perubahan level akses atau cabang hanya dapat dilakukan oleh Admin Pusat.
             </p>
           </div>
         ) : (
           <div className="overflow-x-auto">
-            {userError && !showAddUser && (
+            {userError && (
               <div className="m-4 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-800">
                 {userError}
               </div>
@@ -1147,7 +974,7 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
-                  <th className="py-3 px-6">ID &amp; Nama</th>
+                  <th className="py-3 px-6">Pengguna &amp; Email</th>
                   <th className="py-3 px-4">Level Akses</th>
                   <th className="py-3 px-4">Akses Lokasi</th>
                   <th className="py-3 px-4">Status</th>
@@ -1167,7 +994,9 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                         <div className="font-medium text-slate-900">
                           {u.displayName} {isSelf ? '(Anda)' : ''}
                         </div>
-                        <div className="font-mono text-xs text-slate-500">ID: {u.id}</div>
+                        <div className="font-mono text-xs text-slate-500">
+                          {u.email || u.id}
+                        </div>
                       </td>
                       <td className="py-3 px-4">
                         <select
@@ -1337,50 +1166,17 @@ export const BranchesAccessView: React.FC<BranchesAccessViewProps> = ({
                         </span>
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
+                        {!isSelf ? (
                           <button
                             type="button"
-                            onClick={() => {
-                              setResetUserId(resetUserId === u.id ? null : u.id);
-                              setResetPassword('');
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
+                            disabled={busyUserId === u.id}
+                            onClick={() => void handleUpdateUser(u.id, { active: !u.active })}
+                            className="px-2.5 py-1 text-xs font-medium text-slate-600 border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer disabled:opacity-50"
                           >
-                            <KeyRound className="w-3 h-3" />
-                            Reset Sandi
+                            {u.active ? 'Nonaktifkan' : 'Aktifkan'}
                           </button>
-                          {!isSelf && (
-                            <button
-                              type="button"
-                              disabled={busyUserId === u.id}
-                              onClick={() => void handleUpdateUser(u.id, { active: !u.active })}
-                              className="px-2.5 py-1 text-xs font-medium text-slate-600 border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
-                            >
-                              {u.active ? 'Nonaktifkan' : 'Aktifkan'}
-                            </button>
-                          )}
-                        </div>
-                        {resetUserId === u.id && (
-                          <div className="mt-2 flex items-center justify-end gap-1.5">
-                            <input
-                              type="password"
-                              minLength={6}
-                              value={resetPassword}
-                              onChange={(e) => setResetPassword(e.target.value)}
-                              placeholder="Sandi baru (min. 6)"
-                              className="px-2.5 py-1 text-xs border border-slate-200 rounded-md w-36"
-                            />
-                            <button
-                              type="button"
-                              disabled={resetPassword.length < 6 || busyUserId === u.id}
-                              onClick={() =>
-                                void handleUpdateUser(u.id, { password: resetPassword })
-                              }
-                              className="px-2.5 py-1 text-xs font-medium text-white bg-blue-600 rounded-md disabled:opacity-50 cursor-pointer"
-                            >
-                              Simpan
-                            </button>
-                          </div>
+                        ) : (
+                          <span className="text-xs text-slate-400">—</span>
                         )}
                       </td>
                     </tr>

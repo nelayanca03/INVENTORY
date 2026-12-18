@@ -1,4 +1,5 @@
 import { isOfflineNow, mutateOrQueue } from './apiClient';
+import { fetchFirestorePhotoDataUrl } from './firebaseBackend';
 
 export interface CatalogPhotoPreset {
   id: string;
@@ -57,7 +58,44 @@ function openPhotoDb(): Promise<IDBDatabase> {
   });
 }
 
-async function compressImageToDataUrl(file: File, maxDim = 640): Promise<string> {
+async function putCachedPhoto(key: string, dataUrl: string): Promise<void> {
+  memoryPhotoCache.set(key, dataUrl);
+  try {
+    const db = await openPhotoDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).put(dataUrl, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // ignore storage quota errors gracefully
+  }
+}
+
+async function getCachedPhoto(key: string): Promise<string | null> {
+  const mem = memoryPhotoCache.get(key);
+  if (mem) return mem;
+  try {
+    const db = await openPhotoDb();
+    const dataUrl = await new Promise<string | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(key);
+      req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    if (dataUrl) {
+      memoryPhotoCache.set(key, dataUrl);
+    }
+    return dataUrl;
+  } catch {
+    return null;
+  }
+}
+
+async function compressImageToDataUrl(file: File, maxDim = 480, quality = 0.74): Promise<string> {
   const bitmap = await createImageBitmap(file);
   const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
   const width = Math.max(1, Math.round(bitmap.width * scale));
@@ -71,7 +109,11 @@ async function compressImageToDataUrl(file: File, maxDim = 640): Promise<string>
   }
   ctx.drawImage(bitmap, 0, 0, width, height);
   bitmap.close();
-  return canvas.toDataURL('image/jpeg', 0.82);
+  let result = canvas.toDataURL('image/jpeg', quality);
+  if (result.length > 320_000) {
+    result = canvas.toDataURL('image/jpeg', 0.52);
+  }
+  return result;
 }
 
 /**
@@ -81,19 +123,12 @@ async function compressImageToDataUrl(file: File, maxDim = 640): Promise<string>
 export async function saveLocalPhoto(file: File): Promise<{ photoRef: string; previewUrl: string }> {
   const dataUrl = await compressImageToDataUrl(file);
   const photoId = `ph-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-  const db = await openPhotoDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    tx.objectStore(STORE_NAME).put(dataUrl, photoId);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-  db.close();
+  await putCachedPhoto(photoId, dataUrl);
   return { photoRef: `local://${photoId}`, previewUrl: dataUrl };
 }
 
 /**
- * Uploads a compressed photo to the server (/api/photos) so the image is shared
+ * Uploads a compressed photo to Firestore (/item_photos) so the image is shared
  * across ALL locations, branches, and devices immediately. Falls back cleanly
  * to local IndexedDB + offline queue when offline.
  */
@@ -101,7 +136,7 @@ export async function uploadSharedPhoto(
   file: File,
   options?: { kodeStok?: string; attachToItem?: boolean }
 ): Promise<{ photoUrl: string; queuedOffline: boolean }> {
-  const dataUrl = await compressImageToDataUrl(file, 720);
+  const dataUrl = await compressImageToDataUrl(file, 480, 0.74);
 
   if (isOfflineNow()) {
     const { photoRef } = await saveLocalPhoto(file);
@@ -136,34 +171,49 @@ export async function uploadSharedPhoto(
     return { photoUrl: photoRef, queuedOffline: true };
   }
 
+  // Warm local IndexedDB cache immediately so no extra Firestore read is needed on this device
+  if (res.data.photoUrl.startsWith('fbphoto://')) {
+    const photoId = res.data.photoUrl.slice('fbphoto://'.length);
+    await putCachedPhoto(`fb_${photoId}`, dataUrl);
+  }
+
   return { photoUrl: res.data.photoUrl, queuedOffline: false };
 }
 
 const memoryPhotoCache = new Map<string, string>();
+const inflightPhotoFetches = new Map<string, Promise<string | null>>();
 
 export async function resolvePhotoUrl(photoUrl: string): Promise<string | null> {
   if (!photoUrl) return null;
-  if (!photoUrl.startsWith('local://')) {
-    return photoUrl;
-  }
-  const photoId = photoUrl.slice('local://'.length);
-  const cached = memoryPhotoCache.get(photoId);
-  if (cached) return cached;
 
-  try {
-    const db = await openPhotoDb();
-    const dataUrl = await new Promise<string | null>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(photoId);
-      req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
-      req.onerror = () => reject(req.error);
-    });
-    db.close();
-    if (dataUrl) {
-      memoryPhotoCache.set(photoId, dataUrl);
-    }
-    return dataUrl;
-  } catch {
-    return null;
+  if (photoUrl.startsWith('local://')) {
+    const photoId = photoUrl.slice('local://'.length);
+    return getCachedPhoto(photoId);
   }
+
+  if (photoUrl.startsWith('fbphoto://')) {
+    const photoId = photoUrl.slice('fbphoto://'.length);
+    const cacheKey = `fb_${photoId}`;
+    const cached = await getCachedPhoto(cacheKey);
+    if (cached) return cached;
+
+    const existingFetch = inflightPhotoFetches.get(cacheKey);
+    if (existingFetch) return existingFetch;
+
+    const req = fetchFirestorePhotoDataUrl(photoId)
+      .then(async (dataUrl) => {
+        if (dataUrl) {
+          await putCachedPhoto(cacheKey, dataUrl);
+        }
+        return dataUrl;
+      })
+      .finally(() => {
+        inflightPhotoFetches.delete(cacheKey);
+      });
+
+    inflightPhotoFetches.set(cacheKey, req);
+    return req;
+  }
+
+  return photoUrl;
 }

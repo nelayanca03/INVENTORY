@@ -110,7 +110,7 @@ export const DeleteDataModal: React.FC<DeleteDataModalProps> = ({
       setError(
         hasCustomMasterDeletePassword
           ? 'Masukkan Password Hapus Master Data terlebih dahulu.'
-          : 'Masukkan password akun Anda untuk mengonfirmasi penghapusan.'
+          : 'Ketik HAPUS untuk mengonfirmasi penghapusan data.'
       );
       return;
     }
@@ -373,7 +373,7 @@ export const DeleteDataModal: React.FC<DeleteDataModalProps> = ({
             )}
           </div>
 
-          {/* Required Master Data Delete Password Verification */}
+          {/* Required Master Data Delete Confirmation */}
           <div className="pt-3 border-t border-slate-200 space-y-2">
             <label
               htmlFor="master-delete-password"
@@ -382,36 +382,38 @@ export const DeleteDataModal: React.FC<DeleteDataModalProps> = ({
               <Lock className="w-3.5 h-3.5 text-red-600" />
               {hasCustomMasterDeletePassword
                 ? 'Password Hapus Master Data *'
-                : 'Password Konfirmasi Hapus *'}
+                : 'Konfirmasi Hapus (Ketik HAPUS) *'}
             </label>
             <p className="text-[11px] text-slate-500">
               {hasCustomMasterDeletePassword
                 ? 'Masukkan Password Hapus Master Data yang diatur Admin Pusat untuk melanjutkan.'
-                : 'Masukkan password login akun Anda untuk mencegah penghapusan Master Data yang tidak disengaja.'}
+                : 'Ketik kata HAPUS untuk mencegah penghapusan Master Data yang tidak disengaja.'}
             </p>
             <div className="relative">
               <input
                 id="master-delete-password"
-                type={showPassword ? 'text' : 'password'}
+                type={hasCustomMasterDeletePassword ? (showPassword ? 'text' : 'password') : 'text'}
                 required
-                autoComplete="current-password"
+                autoComplete="off"
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 placeholder={
                   hasCustomMasterDeletePassword
                     ? 'Masukkan password khusus hapus Master...'
-                    : 'Masukkan password akun Anda...'
+                    : 'Ketik HAPUS...'
                 }
                 className="w-full pl-3 pr-10 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-red-500 focus:ring-2 focus:ring-red-500/15"
               />
-              <button
-                type="button"
-                onClick={() => setShowPassword((v) => !v)}
-                aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
-              >
-                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
+              {hasCustomMasterDeletePassword && (
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              )}
             </div>
           </div>
 

@@ -22,7 +22,8 @@ export type ViewTab =
   | 'branches';
 
 export interface UserProfile {
-  id: string; // Login ID
+  id: string; // Firebase Auth UID
+  email?: string; // Loaded from Firebase Auth or isolated /users/{uid}/private/info
   displayName: string;
   role: UserRole;
   branchId: string; // Legacy primary location ID (first of allowedLocationIds or '')

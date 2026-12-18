@@ -1,133 +1,34 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import {
-  ArrowRight,
-  Eye,
-  EyeOff,
-  KeyRound,
-  Lock,
-  RefreshCw,
-  ShieldCheck,
-  User as UserIcon,
-} from 'lucide-react';
+import React, { useState } from 'react';
+import { ArrowRight, LogOut, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { UserProfile } from '../types';
-import {
-  ApiRequestError,
-  fetchAuthStatus,
-  formatErrorMessage,
-  isStandaloneMode,
-  loginWithIdPassword,
-  setupInitialAdmin,
-} from '../lib/apiClient';
+import { signInWithGoogle, signOutFirebase } from '../lib/firebaseBackend';
+import { formatErrorMessage } from '../lib/apiClient';
 
 interface LoginScreenProps {
-  onAuthenticated: (user: UserProfile) => void;
+  loadingAuth?: boolean;
+  deactivatedProfile?: UserProfile | null;
 }
 
-export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
-  const [checkingStatus, setCheckingStatus] = useState(true);
-  const [setupRequired, setSetupRequired] = useState(false);
-  const [standaloneMode, setStandaloneMode] = useState(false);
-  const [connectionWarning, setConnectionWarning] = useState<string | null>(null);
-  const [infoNotice, setInfoNotice] = useState<string | null>(null);
-
-  const [userId, setUserId] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
+export const LoginScreen: React.FC<LoginScreenProps> = ({
+  loadingAuth = false,
+  deactivatedProfile = null,
+}) => {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [errorIsConnection, setErrorIsConnection] = useState(false);
 
-  const checkStatus = useCallback(async () => {
-    setCheckingStatus(true);
-    setConnectionWarning(null);
+  const handleGoogleSignIn = async () => {
     setError(null);
-    setErrorIsConnection(false);
-    try {
-      const res = await fetchAuthStatus();
-      setStandaloneMode(isStandaloneMode());
-      setSetupRequired(Boolean(res.setupRequired));
-      if (res.setupRequired) {
-        setInfoNotice(null);
-      }
-    } catch (err) {
-      setSetupRequired(false);
-      setConnectionWarning(
-        formatErrorMessage(
-          err,
-          'Tidak dapat terhubung ke server aplikasi. Coba muat ulang halaman.'
-        )
-      );
-    } finally {
-      setCheckingStatus(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void checkStatus();
-  }, [checkStatus]);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setErrorIsConnection(false);
-    setInfoNotice(null);
-
-    if (setupRequired) {
-      if (password.length < 6) {
-        setError('Password minimal 6 karakter.');
-        return;
-      }
-      if (password !== confirmPassword) {
-        setError('Konfirmasi password tidak cocok.');
-        return;
-      }
-      setSubmitting(true);
-      try {
-        const res = await setupInitialAdmin({
-          id: userId.trim(),
-          displayName: displayName.trim(),
-          password,
-        });
-        onAuthenticated(res.user);
-      } catch (err) {
-        if (err instanceof ApiRequestError && err.status === 409) {
-          setSetupRequired(false);
-          setInfoNotice(
-            'Akun Admin Pusat sudah terdaftar. Silakan masuk menggunakan ID dan password Anda.'
-          );
-        } else {
-          setError(formatErrorMessage(err, 'Gagal membuat akun Admin Pusat.'));
-          setErrorIsConnection(
-            err instanceof ApiRequestError ? err.isConnectionOrProxyError : err instanceof TypeError
-          );
-        }
-      } finally {
-        setSubmitting(false);
-      }
-      return;
-    }
-
     setSubmitting(true);
     try {
-      const res = await loginWithIdPassword({
-        id: userId.trim(),
-        password,
-      });
-      onAuthenticated(res.user);
+      await signInWithGoogle();
     } catch (err) {
-      if (err instanceof ApiRequestError && err.setupRequired) {
-        setSetupRequired(true);
-        setConnectionWarning(null);
-        setInfoNotice(
-          'Belum ada akun Admin Pusat terdaftar di server. Lengkapi nama lengkap dan ulangi password di bawah untuk mengaktifkan akun Admin Pusat.'
-        );
+      const raw = err instanceof Error ? err.message : '';
+      if (raw.includes('popup-closed-by-user')) {
+        setError('Jendela login Google ditutup sebelum selesai. Silakan coba lagi.');
+      } else if (raw.includes('popup-blocked')) {
+        setError('Popup login diblokir browser. Izinkan popup untuk situs ini lalu coba kembali.');
       } else {
-        setError(formatErrorMessage(err, 'ID atau password salah.'));
-        setErrorIsConnection(
-          err instanceof ApiRequestError ? err.isConnectionOrProxyError : err instanceof TypeError
-        );
+        setError(formatErrorMessage(err, 'Gagal masuk dengan akun Google. Silakan coba lagi.'));
       }
     } finally {
       setSubmitting(false);
@@ -147,177 +48,97 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
 
       <main className="flex-1 flex items-center justify-center px-6 py-8">
         <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-8 flex flex-col justify-between shadow-xs">
-          <div>
-            {checkingStatus ? (
-              <div className="py-12 text-sm text-slate-500">Memeriksa status sistem...</div>
-            ) : (
-              <>
-                <div className="flex items-center gap-2 text-xs font-medium text-blue-700 mb-2">
-                  {setupRequired ? (
-                    <>
-                      <ShieldCheck className="w-4 h-4" />
-                      <span>Pengaturan Awal Admin Pusat</span>
-                    </>
-                  ) : (
-                    <>
-                      <KeyRound className="w-4 h-4" />
-                      <span>Akses Internal Terbatas</span>
-                    </>
-                  )}
-                </div>
-
-                <h1
-                  className="text-2xl font-bold text-slate-900 tracking-tight leading-tight"
-                  style={{ textWrap: 'balance' }}
-                >
-                  {setupRequired
-                    ? 'Buat Akun Admin Pusat Pertama'
-                    : 'Masuk ke Ruang Kerja Inventori'}
+          {loadingAuth ? (
+            <div className="py-12 text-center space-y-3">
+              <div className="w-7 h-7 border-2 border-slate-200 border-t-slate-900 rounded-full animate-spin mx-auto" />
+              <div className="text-sm text-slate-600">Menghubungkan ke server Firebase...</div>
+            </div>
+          ) : deactivatedProfile ? (
+            <div className="space-y-5">
+              <div className="flex items-center gap-2 text-xs font-medium text-red-700">
+                <ShieldAlert className="w-4 h-4" />
+                <span>Akses Akun Dinonaktifkan</span>
+              </div>
+              <div>
+                <h1 className="text-xl font-bold text-slate-900 tracking-tight">
+                  Akun Anda Belum Aktif
                 </h1>
                 <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-                  {setupRequired
-                    ? 'Tentukan ID dan password Admin Pusat. Setelah dibuat, hanya Admin Pusat yang dapat menambahkan akun staf cabang.'
-                    : 'Gunakan ID pengguna dan password yang telah dibuat oleh Admin Pusat.'}
+                  Akun <strong className="text-slate-900">{deactivatedProfile.displayName}</strong>{' '}
+                  ({deactivatedProfile.email || deactivatedProfile.id}) saat ini dinonaktifkan oleh
+                  Admin Pusat. Hubungi Admin Pusat untuk mengaktifkan kembali akses Anda.
                 </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void signOutFirebase()}
+                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Keluar &amp; Ganti Akun Google</span>
+              </button>
+            </div>
+          ) : (
+            <div>
+              <div className="flex items-center gap-2 text-xs font-medium text-blue-700 mb-2">
+                <ShieldCheck className="w-4 h-4" />
+                <span>Sinkronisasi Cloud Real-Time (Firebase)</span>
+              </div>
 
-                <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-                  {connectionWarning && !error && (
-                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 space-y-2">
-                      <p className="font-medium leading-relaxed">{connectionWarning}</p>
-                      <button
-                        type="button"
-                        onClick={() => void checkStatus()}
-                        className="inline-flex items-center gap-1.5 font-semibold text-amber-950 underline underline-offset-2 hover:text-amber-700 cursor-pointer"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Hubungkan Ulang</span>
-                      </button>
-                    </div>
-                  )}
+              <h1
+                className="text-2xl font-bold text-slate-900 tracking-tight leading-tight"
+                style={{ textWrap: 'balance' }}
+              >
+                Masuk ke Ruang Kerja Inventori
+              </h1>
+              <p className="mt-2 text-sm text-slate-600 leading-relaxed">
+                Masuk menggunakan akun Google Anda untuk mengakses database inventori bersama secara
+                real-time lintas cabang dan perangkat.
+              </p>
 
-                  {infoNotice && (
-                    <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs font-medium text-blue-900 leading-relaxed">
-                      {infoNotice}
-                    </div>
-                  )}
-
-                  {error && (
-                    <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800 space-y-2">
-                      <p className="leading-relaxed">{error}</p>
-                      {(errorIsConnection || connectionWarning) && (
-                        <button
-                          type="button"
-                          onClick={() => void checkStatus()}
-                          className="inline-flex items-center gap-1.5 font-semibold text-red-900 underline underline-offset-2 hover:text-red-700 cursor-pointer"
-                        >
-                          <RefreshCw className="w-3.5 h-3.5" />
-                          <span>Periksa Ulang Koneksi Server</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                      ID Pengguna
-                    </label>
-                    <div className="relative">
-                      <UserIcon className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="text"
-                        required
-                        autoComplete="username"
-                        value={userId}
-                        onChange={(e) => setUserId(e.target.value)}
-                        placeholder={setupRequired ? 'Misal: admin' : 'Masukkan ID Anda'}
-                        className="w-full pl-10 pr-3.5 py-2.5 text-sm font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                      />
-                    </div>
+              <div className="mt-6 space-y-4">
+                {error && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800 leading-relaxed">
+                    {error}
                   </div>
+                )}
 
-                  {setupRequired && (
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                        Nama Lengkap Admin
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        value={displayName}
-                        onChange={(e) => setDisplayName(e.target.value)}
-                        placeholder="Misal: Admin Pusat"
-                        className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                      />
-                    </div>
-                  )}
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void handleGoogleSignIn()}
+                  className="w-full inline-flex items-center justify-center gap-3 px-5 py-3.5 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-xl disabled:opacity-60 transition-colors cursor-pointer"
+                >
+                  <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      fill="#EA4335"
+                      d="M12 5.04c1.68 0 3.19.58 4.38 1.71l3.28-3.28C17.67 1.62 15.08.6 12 .6 7.36.6 3.35 3.26 1.4 7.13l3.82 2.97C6.13 7.21 8.83 5.04 12 5.04z"
+                    />
+                    <path
+                      fill="#4285F4"
+                      d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58l3.71 2.88c2.17-2 3.71-4.95 3.71-8.7z"
+                    />
+                    <path
+                      fill="#FBBC05"
+                      d="M5.22 14.9A7.01 7.01 0 0 1 4.86 12c0-1.01.18-1.99.49-2.9L1.53 6.13A11.4 11.4 0 0 0 .6 12c0 1.85.44 3.6 1.22 5.15l3.4-2.25z"
+                    />
+                    <path
+                      fill="#34A853"
+                      d="M12 23.4c3.08 0 5.66-1.02 7.55-2.77l-3.71-2.88c-1.03.69-2.34 1.1-3.84 1.1-3.17 0-5.86-2.14-6.82-5.02l-3.78 2.93C3.35 20.66 7.36 23.4 12 23.4z"
+                    />
+                  </svg>
+                  <span>{submitting ? 'Menghubungkan ke Google...' : 'Masuk dengan Google'}</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
 
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                      Password
-                    </label>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type={showPassword ? 'text' : 'password'}
-                        required
-                        minLength={setupRequired ? 6 : 1}
-                        autoComplete={setupRequired ? 'new-password' : 'current-password'}
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder={setupRequired ? 'Minimal 6 karakter' : 'Masukkan password'}
-                        className="w-full pl-10 pr-10 py-2.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword((prev) => !prev)}
-                        aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                      >
-                        {showPassword ? (
-                          <EyeOff className="w-4 h-4" />
-                        ) : (
-                          <Eye className="w-4 h-4" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
-
-                  {setupRequired && (
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                        Ulangi Password
-                      </label>
-                      <input
-                        type={showPassword ? 'text' : 'password'}
-                        required
-                        minLength={6}
-                        autoComplete="new-password"
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        placeholder="Ketik ulang password"
-                        className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                      />
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={submitting}
-                    className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-xl disabled:opacity-60 transition-colors cursor-pointer"
-                  >
-                    <span>
-                      {submitting
-                        ? 'Memproses...'
-                        : setupRequired
-                          ? 'Aktifkan Akun Admin Pusat'
-                          : 'Masuk'}
-                    </span>
-                    <ArrowRight className="w-4 h-4" />
-                  </button>
-                </form>
-              </>
-            )}
-          </div>
+                <p className="text-[11px] text-slate-500 leading-relaxed">
+                  Anggota staf baru yang masuk pertama kali akan otomatis terdaftar dengan status 0
+                  lokasi sampai Admin Pusat menetapkan akses cabang di menu{' '}
+                  <span className="font-medium text-slate-700">Cabang &amp; Akun</span>.
+                </p>
+              </div>
+            </div>
+          )}
 
           <div className="mt-8 pt-5 border-t border-slate-100 space-y-2 text-xs text-slate-500">
             <div className="flex items-baseline justify-between">
@@ -325,14 +146,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
               <span className="font-mono text-slate-900">KODE STOK (SKU)</span>
             </div>
             <div className="flex items-baseline justify-between">
-              <span>Pembuatan Akun</span>
-              <span className="font-mono text-slate-900">Khusus Admin Pusat</span>
+              <span>Database Backend</span>
+              <span className="font-mono text-slate-900">Firebase Firestore (Shared)</span>
             </div>
             <div className="flex items-baseline justify-between">
-              <span>Penyimpanan &amp; Offline</span>
-              <span className="font-mono text-slate-900">
-                {standaloneMode ? 'Lokal Browser (Mandiri)' : 'Server + Cache Offline'}
-              </span>
+              <span>Sinkronisasi &amp; Offline</span>
+              <span className="font-mono text-slate-900">Real-Time + Antrean Offline</span>
             </div>
           </div>
         </div>

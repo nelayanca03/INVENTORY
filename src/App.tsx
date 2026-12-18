@@ -26,12 +26,18 @@ import {
 import {
   fetchSnapshot,
   flushOfflineQueue,
+  formatErrorMessage,
   isOfflineNow,
   mutateOrQueue,
-  setAuthToken,
+  setActiveProfile,
   setManualOfflineState,
-  subscribeLiveEvents,
 } from './lib/apiClient';
+import {
+  ensureUserProfile,
+  signOutFirebase,
+  subscribeAuthChanges,
+  subscribeFirebaseLiveSnapshot,
+} from './lib/firebaseBackend';
 import {
   listOfflineOps,
   loadCachedSnapshot,
@@ -91,7 +97,9 @@ export default function App() {
   const isBrowserOnline = useOnlineStatus();
   const [isManualOffline, setIsManualOffline] = useState(false);
 
+  const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [fatalError, setFatalError] = useState<Error | null>(null);
   const [snapshot, setSnapshot] = useState<AppSnapshot>(EMPTY_SNAPSHOT);
   const [dataLoading, setDataLoading] = useState(false);
   const [pendingOps, setPendingOps] = useState<OfflineQueuedOp[]>([]);
@@ -118,6 +126,10 @@ export default function App() {
     defaultLocationId?: string;
   } | null>(null);
 
+  if (fatalError) {
+    throw fatalError;
+  }
+
   const showToast = useCallback((msg: string) => {
     setToast(msg);
   }, []);
@@ -140,6 +152,40 @@ export default function App() {
     });
   }, [refreshPendingOps]);
 
+  // Firebase Auth Readiness Gate
+  useEffect(() => {
+    let mounted = true;
+    const unsubscribe = subscribeAuthChanges((fbUser) => {
+      if (!fbUser) {
+        if (!mounted) return;
+        setActiveProfile(null);
+        setProfile(null);
+        setSnapshot(EMPTY_SNAPSHOT);
+        setAuthReady(true);
+        return;
+      }
+
+      setAuthReady(false);
+      ensureUserProfile(fbUser)
+        .then((userProfile) => {
+          if (!mounted) return;
+          setActiveProfile(userProfile);
+          setProfile(userProfile);
+          setAuthReady(true);
+        })
+        .catch((err) => {
+          if (!mounted) return;
+          setAuthReady(true);
+          setFatalError(err instanceof Error ? err : new Error(String(err)));
+        });
+    });
+
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
+  }, []);
+
   const refreshSnapshot = useCallback(
     async (silent = false) => {
       if (!silent) setDataLoading(true);
@@ -152,32 +198,14 @@ export default function App() {
         }
         const data = await fetchSnapshot();
         setSnapshot(data);
-        if (data.currentUser) {
-          const freshUser = data.currentUser;
-          setProfile((prev) => {
-            if (!prev) return prev;
-            const prevLocs = getUserAllowedLocationIds(prev).join(',');
-            const nextLocs = getUserAllowedLocationIds(freshUser).join(',');
-            if (
-              prev.id === freshUser.id &&
-              prev.displayName === freshUser.displayName &&
-              prev.role === freshUser.role &&
-              prev.branchId === freshUser.branchId &&
-              prevLocs === nextLocs
-            ) {
-              return prev;
-            }
-            return freshUser;
-          });
-        }
         await saveCachedSnapshot(data);
         await refreshPendingOps();
       } catch (err) {
         const cached = await loadCachedSnapshot();
         if (cached) {
           setSnapshot(cached);
-        } else if (err instanceof Error) {
-          showToast(err.message);
+        } else {
+          showToast(formatErrorMessage(err, 'Gagal memuat data dari Firebase.'));
         }
       } finally {
         if (!silent) setDataLoading(false);
@@ -187,40 +215,91 @@ export default function App() {
   );
 
   const profileId = profile?.id || null;
+  const profileRole = profile?.role || null;
+  const profileActive = Boolean(profile?.active);
 
   // Sync queued offline actions automatically whenever connectivity is restored
   useEffect(() => {
-    if (!profileId || !isBrowserOnline || isManualOffline) return;
+    if (!authReady || !profileId || !profileActive || !isBrowserOnline || isManualOffline) return;
     let active = true;
     flushOfflineQueue().then(async ({ syncedCount, failedCount }) => {
       if (!active) return;
       if (syncedCount > 0) {
         showToast(
-          `${syncedCount} perubahan offline berhasil disinkronkan ke server online.${
+          `${syncedCount} perubahan offline berhasil disinkronkan ke Firebase.${
             failedCount > 0 ? ` (${failedCount} dilewati)` : ''
           }`
         );
       }
       await refreshPendingOps();
-      await refreshSnapshot(true);
     });
     return () => {
       active = false;
     };
-  }, [profileId, isBrowserOnline, isManualOffline, refreshPendingOps, refreshSnapshot, showToast]);
+  }, [authReady, profileId, profileActive, isBrowserOnline, isManualOffline, refreshPendingOps, showToast]);
 
-  // Initial load + real-time SSE sync after login
+  // Real-Time Firestore Live Subscription (gated strictly on authReady & active profile)
   useEffect(() => {
-    if (!profileId) return;
-    void refreshSnapshot(false);
-    const unsubscribe = subscribeLiveEvents(() => {
-      void refreshSnapshot(true);
-    });
-    return unsubscribe;
-  }, [profileId, refreshSnapshot]);
+    if (!authReady || !profile || !profile.active) return;
+
+    let active = true;
+    setDataLoading(true);
+
+    // Hydrate immediately from cached IndexedDB snapshot if offline
+    if (isOfflineNow()) {
+      void loadCachedSnapshot().then((cached) => {
+        if (active && cached) setSnapshot(cached);
+        if (active) setDataLoading(false);
+      });
+      return () => {
+        active = false;
+      };
+    }
+
+    const unsubscribe = subscribeFirebaseLiveSnapshot(
+      profile,
+      (nextSnapshot) => {
+        if (!active) return;
+        setSnapshot(nextSnapshot);
+        setDataLoading(false);
+        void saveCachedSnapshot(nextSnapshot);
+      },
+      (freshUser) => {
+        if (!active) return;
+        setActiveProfile(freshUser);
+        setProfile((prev) => {
+          if (!prev) return freshUser;
+          const prevLocs = getUserAllowedLocationIds(prev).join(',');
+          const nextLocs = getUserAllowedLocationIds(freshUser).join(',');
+          if (
+            prev.id === freshUser.id &&
+            prev.displayName === freshUser.displayName &&
+            prev.role === freshUser.role &&
+            prev.branchId === freshUser.branchId &&
+            prev.active === freshUser.active &&
+            prevLocs === nextLocs
+          ) {
+            return prev;
+          }
+          return freshUser;
+        });
+      },
+      (err) => {
+        if (!active) return;
+        setDataLoading(false);
+        showToast(formatErrorMessage(err, 'Terjadi kendala sinkronisasi Firebase.'));
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+    // Depend only on primitive identity/role/active fields so profile displayName/location edits don't tear down listeners
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, profileId, profileRole, profileActive, isManualOffline, isBrowserOnline]);
 
   // Project any pending offline operations optimistically onto the UI snapshot
-  // without touching the online server until connectivity returns
   const displaySnapshot = useMemo(
     () => applyPendingOpsToSnapshot(snapshot, pendingOps, profile),
     [snapshot, pendingOps, profile]
@@ -270,7 +349,7 @@ export default function App() {
     setIsManualOffline(nextOffline);
     if (nextOffline) {
       showToast(
-        'Mode Offline aktif. Perubahan langsung tampil di UI lokal dan baru dikirim saat online kembali.'
+        'Mode Offline aktif. Perubahan langsung tampil di UI lokal dan baru dikirim ke Firebase saat online kembali.'
       );
     } else {
       const { syncedCount } = await flushOfflineQueue();
@@ -278,8 +357,8 @@ export default function App() {
       await refreshSnapshot(true);
       showToast(
         syncedCount > 0
-          ? `Online kembali — ${syncedCount} perubahan offline berhasil disinkronkan ke server.`
-          : 'Terhubung kembali ke server.'
+          ? `Online kembali — ${syncedCount} perubahan offline berhasil disinkronkan ke Firebase.`
+          : 'Terhubung kembali ke Firebase.'
       );
     }
   };
@@ -293,19 +372,19 @@ export default function App() {
         body: {},
         label: 'Muat data contoh',
       });
-      await refreshSnapshot(true);
-      showToast(res.data?.message || 'Data contoh berhasil dimuat.');
+      showToast(res.data?.message || 'Data contoh berhasil dimuat ke Firebase.');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Gagal memuat data contoh.');
+      showToast(formatErrorMessage(err, 'Gagal memuat data contoh.'));
     } finally {
       setSeeding(false);
     }
   };
 
-  const handleSignOut = () => {
-    setAuthToken(null);
+  const handleSignOut = async () => {
     setManualOfflineState(false);
     setIsManualOffline(false);
+    setActiveProfile(null);
+    await signOutFirebase();
     setProfile(null);
     setSnapshot(EMPTY_SNAPSHOT);
   };
@@ -313,9 +392,6 @@ export default function App() {
   const handleMutationDone = async (message: string, _optimisticItem?: InventoryItem) => {
     showToast(message);
     await refreshPendingOps();
-    if (!isOfflineNow()) {
-      await refreshSnapshot(true);
-    }
   };
 
   const isCentralAdmin = profile?.role === 'central_admin';
@@ -326,8 +402,16 @@ export default function App() {
     }
   }, [profile, isCentralAdmin, activeTab]);
 
+  if (!authReady) {
+    return <LoginScreen loadingAuth />;
+  }
+
   if (!profile) {
-    return <LoginScreen onAuthenticated={(user) => setProfile(user)} />;
+    return <LoginScreen />;
+  }
+
+  if (!profile.active) {
+    return <LoginScreen deactivatedProfile={profile} />;
   }
 
   const visibleNavItems = NAV_ITEMS.filter((item) => !item.adminOnly || isCentralAdmin);
@@ -396,7 +480,7 @@ export default function App() {
             ) : (
               <Cloud className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
             )}
-            {isEffectivelyOffline ? 'Mode Offline Aktif' : 'Terhubung Online'}
+            {isEffectivelyOffline ? 'Mode Offline Aktif' : 'Firebase Real-Time'}
           </span>
           <span className="text-[11px] underline">
             {isManualOffline ? 'Sinkron' : 'Uji Offline'}
@@ -416,7 +500,7 @@ export default function App() {
           </div>
           <button
             type="button"
-            onClick={handleSignOut}
+            onClick={() => void handleSignOut()}
             title="Keluar akun"
             aria-label="Keluar akun"
             className="p-2 text-slate-400 hover:text-slate-900 hover:bg-slate-100 rounded-lg shrink-0"
